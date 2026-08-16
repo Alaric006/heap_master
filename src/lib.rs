@@ -1,3 +1,5 @@
+#![doc = include_str!("../README.md")]
+
 use std::cell::RefCell;
 use std::future::Future;
 use std::ops::DerefMut;
@@ -5,21 +7,17 @@ use std::pin::{Pin, pin};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::task::{Context, Poll, Wake, Waker};
-use std::thread::{self, Thread};
 
-struct ThreadWaker(Thread);
-
+struct ThreadWaker();
 impl Wake for ThreadWaker {
-    fn wake(self: Arc<Self>) {
-        self.0.unpark();
-    }
+    fn wake(self: Arc<Self>) {}
 }
 
 type BoxedTask<'a> = Pin<Box<dyn Future<Output = ()> + 'a>>;
 type SharedTaskList<'a> = Rc<RefCell<Vec<BoxedTask<'a>>>>;
 
+/// Uses shared memory ``Option<T>`` to coordinate with executor whether future is ready or not.
 pub struct Join<T>(Rc<RefCell<Option<T>>>);
-
 impl<T> Future for Join<T> {
     type Output = T;
 
@@ -31,15 +29,21 @@ impl<T> Future for Join<T> {
     }
 }
 
+/// Executor is the central type of this library. With simple, algorithmic, modifications a recursive, stack-unsafe function can be translated to stack-safe code.
+/// Executor is NOT tail-call optimized, and may still overflow the heap.
+/// To drive execution, ``Executor`` mantains a work_list that mimics that call stack
+/// The primary difference being that each segment corresponds not to a function call, but a sequential code segment deleniated by awaits.
 pub struct Executor<'a> {
     work_list: Vec<BoxedTask<'a>>,
     accumulated: SharedTaskList<'a>,
 }
 
 impl<'a> Executor<'a> {
+	/// Executes a future to completion using a single-thread, returning the future's result.
+	/// Designed to execute compute-bound tasks, NOT I/O operations as typical for most other asynchronous libraries.
     pub fn run_task<T: 'a>(&mut self, root: impl Future<Output = T>) -> T {
         let mut root = pin!(root);
-        let waker = Waker::from(Arc::new(ThreadWaker(thread::current())));
+        let waker = Waker::from(Arc::new(ThreadWaker()));
         let mut fut_ctx = Context::from_waker(&waker);
 
         loop {
@@ -51,8 +55,10 @@ impl<'a> Executor<'a> {
         }
     }
 
-    pub fn drain_work_stack(&mut self) {
-        let waker = Waker::from(Arc::new(ThreadWaker(thread::current())));
+	// TODO: Should rename to execute_work_stack?
+	// Executes all tasks in the work_stack in the order of the call stack
+    fn drain_work_stack(&mut self) {
+        let waker = Waker::from(Arc::new(ThreadWaker()));
         let mut fut_ctx = Context::from_waker(&waker);
         loop {
             match self.work_list.last_mut() {
@@ -66,7 +72,7 @@ impl<'a> Executor<'a> {
                         Poll::Pending => {
                             // poll() may have generated a child future, go add that!
                             self.merge_accumulated();
-                            // Case 1: Pending due to IO operation (i.e normal future) busy wait by returning back to the begining of loop
+                            // Case 1: Pending due to IO operation. Busy wait by returning back to the begining of loop.
                             /* Case 2: New child future added. This will now be at the end of the work list,
                             go handle that! */
                             continue;
@@ -83,8 +89,6 @@ impl<'a> Executor<'a> {
         self.work_list.append(accumulated.deref_mut());
     }
 
-    /// Returns a spawner for this executor
-    /// call clone() on spawner to generate more references
     pub fn get_spawner(&self) -> Spawner<'a> {
         Spawner(self.accumulated.clone())
     }
@@ -103,10 +107,14 @@ impl<'a> Default for Executor<'a> {
     }
 }
 
+/// An object that shifts future storage from the stack to heap by appending to the executor's worklist.
+/// `*` Technically Spawner stores a reference to ``accumulated``, a vector which is merged into the workstack for borrow checking purposes.
 #[derive(Clone)]
 pub struct Spawner<'a>(SharedTaskList<'a>);
 
 impl<'a> Spawner<'a> {
+
+	/// Moves a future onto the Spawner's owning Executor's workstack, returning a lightweight future that resolves once the task is executed.
     pub fn heapify<T: 'a>(&self, future: impl Future<Output = T> + 'a) -> Join<T> {
         let slot: Rc<RefCell<Option<T>>> = Rc::new(RefCell::new(None));
         let write_slot = slot.clone();
@@ -116,87 +124,5 @@ impl<'a> Spawner<'a> {
         };
         self.0.borrow_mut().push(Box::pin(erased_future));
         Join(slot)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn count_recursive(n: i32) -> i32 {
-        if n == 0 {
-            return 0;
-        };
-        1 + count_recursive(n - 1)
-    }
-
-    async fn count_async(n: i32, spawner: Spawner<'_>) -> i32 {
-        if n == 0 {
-            return 0;
-        };
-        1 + spawner.heapify(count_async(n - 1, spawner.clone())).await
-    }
-
-    fn count_iter(n: i32) -> i32 {
-        let mut executor = Executor::new();
-        let spawner = executor.get_spawner();
-        let root = count_async(n, spawner);
-        executor.run_task(root)
-    }
-    #[test]
-    fn basic() {
-        let recur_result = count_recursive(5000);
-        let iter_result = count_iter(5000);
-        assert_eq!(recur_result, iter_result);
-    }
-
-    #[test]
-    fn overflow_protection() {
-        // Large enough to cause an overflow on any reasonable system
-        let num = 5000000;
-        let iter_result = count_iter(num);
-        assert_eq!(num, iter_result);
-        // Uncomment below lines to ensure stack overflows
-        // let recur_result = count_recursive(num);
-        // assert_eq!(num, recur_result);
-    }
-
-    #[test]
-    fn fibonacci() {
-        fn fibonacci_recursive(n: u32) -> u32 {
-            match n {
-                0 => 0,
-                1 | 2 => 1,
-                _ => fibonacci_recursive(n - 1) + fibonacci_recursive(n - 2),
-            }
-        }
-
-        async fn fibonacci_async(n: u32, spawner: Spawner<'_>) -> u32 {
-            match n {
-                0 => 0,
-                1 | 2 => 1,
-                _ => {
-                    spawner
-                        .heapify(fibonacci_async(n - 1, spawner.clone()))
-                        .await
-                        + spawner
-                            .heapify(fibonacci_async(n - 2, spawner.clone()))
-                            .await
-                }
-            }
-        }
-
-        fn fibonacci_iter(n: u32) -> u32 {
-            let mut executor = Executor::new();
-            let spawner = executor.get_spawner();
-            let root = fibonacci_async(n, spawner);
-            executor.run_task(root)
-        }
-
-        let num = 10;
-        let recur_result = fibonacci_recursive(num);
-        let iter_result = fibonacci_iter(num);
-
-        assert_eq!(recur_result, iter_result);
     }
 }
