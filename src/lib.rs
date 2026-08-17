@@ -1,4 +1,63 @@
-#![doc = include_str!("../README.md")]
+//! # Overview
+//!
+//! This library provides a simple solution to preventing stack overflows via a lightweight, single-threaded, asynchronous runtime that stores split code sections on the heap. But how does ``async`` code help with stack safety?
+//! ``async`` automatically splits the code into segments. This is necessary to provide pause points to switch between code tasks.
+//! Most asynchronous libraries take advantage of this feature to pause the current segment and execute other code during I/O intensive operations.
+//! Instead, this library uses ``async`` to break down large function call trees into segments that may safely be executed without fear of blowing up the stack.
+//! # Practical Usage
+//! The previous sectoin provided helpful context to understand how to best use this library, but was predominantly abstract. Let's walk through an example to get a feel for the library!
+//!
+//! ### Recursive Counting
+//!
+//! Let us begin with a simple counting function:
+//! ```rust
+//! fn count(n: i32) -> i32 {
+//!    if n == 0 {
+//!            return 0;
+//!    };
+//!    1 + count(n - 1)
+//! }
+//! assert_eq!(count(500), 500);
+//! ```
+//! While transparently an asinine example, pretend for an instant that ``count()`` was a critical function.
+//! Unfortunately, given a large enough number, the chain of recursive calls to ``count()`` would overflow the stack! How do we prevent this?
+//!
+//! ### Stack Safe Counting
+//!
+//! ```rust
+//! use heap_master::{Executor, Spawner};
+//! async fn count_async(n: i32, spawner: Spawner<'_>) -> i32 {
+//!    if n == 0 {
+//!        return 0;
+//!    };
+//!    1 + spawner.heapify(count_async(n - 1, spawner.clone())).await
+//! }
+//!
+//! fn count_iter(n: i32) -> i32 {
+//!    let mut executor = Executor::new();
+//!    let spawner = executor.spawner();
+//!    let root = count_async(n, spawner);
+//!    executor.execute(root)
+//! }
+//!
+//! assert_eq!(count_iter(500), 500);
+//! ```
+//! ``count_async()`` is very nearly the same as our basic count(), except for the last line!
+//! The call to ``spawner.heapify()`` moves the future returned by ``count_async(..)`` onto the Executor's worklist (stored on the heap).
+//! The computational cost of calling ``spawner.clone()`` is minimal as spawner wraps an ``Rc<..>`` type. ``count_iter()`` is a normal, non-asynchronous function that initializes the asynchronous runtime and calls it to execute the heapified version.
+//! In detail:
+//! - `Executor::new()` instantiates the single-threaded asynchronous runtime that executes the recursive operation.
+//! - ``executor.get_spawner()`` returns a handle with the ability to add futures to the executor's worklist.
+//! - count_async(..) immediately returns a future that promises to execute the entirety of count(n).
+//! - ``executor.run_task(root)`` calls the runtime to execute the given future.
+//! # Transforming methods to Stack Safety
+//! This example above demonstrates the transformation to stack safe code.
+//! In the future we would like to automate this process through a macro.
+//! However, for the time being, the following procedure will get you all the way to stack safety:
+//! 1. Identify the function(s) that take part in the stack overflow chain.
+//! 1. Identify the root (initiating) function call of the chain.
+//! 1. Add a ``Spawner<'_>`` parameter to every complicit function.
+//! 1.  Wrap each recursive (or mutually recursive) call with ``spawner.heapify(recursive_func(.., spawner.clone())).await``
 
 use std::cell::RefCell;
 use std::future::Future;
@@ -13,12 +72,9 @@ impl Wake for ThreadWaker {
     fn wake(self: Arc<Self>) {}
 }
 
-type BoxedTask<'a> = Pin<Box<dyn Future<Output = ()> + 'a>>;
-type SharedTaskList<'a> = Rc<RefCell<Vec<BoxedTask<'a>>>>;
-
 /// Uses shared memory ``Option<T>`` to coordinate with executor whether future is ready or not.
-pub struct Join<T>(Rc<RefCell<Option<T>>>);
-impl<T> Future for Join<T> {
+pub struct HeapFuture<T>(Rc<RefCell<Option<T>>>);
+impl<T> Future for HeapFuture<T> {
     type Output = T;
 
     fn poll(self: std::pin::Pin<&mut Self>, _: &mut std::task::Context<'_>) -> Poll<Self::Output> {
@@ -29,19 +85,24 @@ impl<T> Future for Join<T> {
     }
 }
 
+type BoxedTask<'a> = Pin<Box<dyn Future<Output = ()> + 'a>>;
+type SharedTaskList<'a> = Rc<RefCell<Vec<BoxedTask<'a>>>>;
+
 /// Executor is the central type of this library. With simple, algorithmic, modifications a recursive, stack-unsafe function can be translated to stack-safe code.
 /// Executor is NOT tail-call optimized, and may still overflow the heap.
 /// To drive execution, ``Executor`` mantains a work_list that mimics that call stack
 /// The primary difference being that each segment corresponds not to a function call, but a sequential code segment deleniated by awaits.
+/// Any practical usage of Executor is entagled with [`Spawner`]
+/// See the crate level documentation for an example.
 pub struct Executor<'a> {
     work_list: Vec<BoxedTask<'a>>,
     accumulated: SharedTaskList<'a>,
 }
 
 impl<'a> Executor<'a> {
-	/// Executes a future to completion using a single-thread, returning the future's result.
-	/// Designed to execute compute-bound tasks, NOT I/O operations as typical for most other asynchronous libraries.
-    pub fn run_task<T: 'a>(&mut self, root: impl Future<Output = T>) -> T {
+    /// Executes a future to completion using a single-thread, returning the future's result.
+    /// Designed to execute compute-bound tasks, NOT I/O operations as typical for most other asynchronous libraries.
+    pub fn execute<T: 'a>(&mut self, root: impl Future<Output = T>) -> T {
         let mut root = pin!(root);
         let waker = Waker::from(Arc::new(ThreadWaker()));
         let mut fut_ctx = Context::from_waker(&waker);
@@ -50,14 +111,13 @@ impl<'a> Executor<'a> {
             if let Poll::Ready(root_val) = root.as_mut().poll(&mut fut_ctx) {
                 return root_val;
             }
-            self.merge_accumulated();
-            self.drain_work_stack();
+            self.append_accumulated();
+            self.execute_work_stack();
         }
     }
 
-	// TODO: Should rename to execute_work_stack?
-	// Executes all tasks in the work_stack in the order of the call stack
-    fn drain_work_stack(&mut self) {
+    // Executes all tasks in the work_stack in calling order
+    fn execute_work_stack(&mut self) {
         let waker = Waker::from(Arc::new(ThreadWaker()));
         let mut fut_ctx = Context::from_waker(&waker);
         loop {
@@ -71,7 +131,7 @@ impl<'a> Executor<'a> {
                         }
                         Poll::Pending => {
                             // poll() may have generated a child future, go add that!
-                            self.merge_accumulated();
+                            self.append_accumulated();
                             // Case 1: Pending due to IO operation. Busy wait by returning back to the begining of loop.
                             /* Case 2: New child future added. This will now be at the end of the work list,
                             go handle that! */
@@ -83,13 +143,15 @@ impl<'a> Executor<'a> {
         }
     }
 
-    /// Appends accumulated to work_list
-    fn merge_accumulated(&mut self) {
+    /// Appends ``accumulated`` to ``work_stack``
+    fn append_accumulated(&mut self) {
         let mut accumulated = self.accumulated.borrow_mut();
         self.work_list.append(accumulated.deref_mut());
     }
 
-    pub fn get_spawner(&self) -> Spawner<'a> {
+    /// Returns the [`Spawner`] object for this ``Executor``.
+    /// [`Spawner`]: #struct.Spawner
+    pub fn spawner(&self) -> Spawner<'a> {
         Spawner(self.accumulated.clone())
     }
 
@@ -107,15 +169,35 @@ impl<'a> Default for Executor<'a> {
     }
 }
 
-/// An object that shifts future storage from the stack to heap by appending to the executor's worklist.
-/// `*` Technically Spawner stores a reference to ``accumulated``, a vector which is merged into the workstack for borrow checking purposes.
+/// An object that shifts future storage from the stack to heap by appending to its [`Executor`]'s worklist.
+/// Pass as an argument to all recursive methods in the chain that you would like to "heapify".
+/// Calling [`Clone::clone()`] is a trivial operation that only increments a reference counter.
 #[derive(Clone)]
 pub struct Spawner<'a>(SharedTaskList<'a>);
 
 impl<'a> Spawner<'a> {
-
-	/// Moves a future onto the Spawner's owning Executor's workstack, returning a lightweight future that resolves once the task is executed.
-    pub fn heapify<T: 'a>(&self, future: impl Future<Output = T> + 'a) -> Join<T> {
+    /// Moves future onto its owning [`Executor`]'s workstack, returning a lightweight future handle that resolves once the heap-shifted future is executed.
+    /// All [`HeapFuture`]s returned by a call to [`Spawner::heapify()`] can **only** be driven by the [`Executor`] that owns this [`Spawner`].
+    ///
+    /// # Examples
+    /// ```rust
+    /// use heap_master::{Executor, Spawner};
+    /// async fn count(n: u32, spawner: Spawner<'_>) -> u32 {
+    ///     match n {
+    ///            0 => 0,
+    ///            _ => 1 + spawner.heapify(count(n - 1, spawner.clone())).await,
+    ///        }
+    /// }
+    /// let mut executor = Executor::new();
+    /// let spawner = executor.spawner();
+    /// let result = executor.execute(count(100, spawner.clone()));
+    /// // This will work
+    /// assert_eq!(result, 100)
+    /// // This would not
+    /// // let new_executor = Executor::new();
+    /// // let new_result = new_executor.execute(count(100, spawner.clone()));
+    /// ```
+    pub fn heapify<T: 'a>(&self, future: impl Future<Output = T> + 'a) -> HeapFuture<T> {
         let slot: Rc<RefCell<Option<T>>> = Rc::new(RefCell::new(None));
         let write_slot = slot.clone();
         let erased_future = async move {
@@ -123,6 +205,6 @@ impl<'a> Spawner<'a> {
             *write_slot.borrow_mut() = Some(result);
         };
         self.0.borrow_mut().push(Box::pin(erased_future));
-        Join(slot)
+        HeapFuture(slot)
     }
 }

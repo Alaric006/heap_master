@@ -29,7 +29,7 @@ fn count_iter(n: i32) -> i32 {
    let mut executor = Executor::new();
    let spawner = executor.get_spawner();
    let root = count_async(n, spawner);
-   executor.run_task(root)
+   executor.execute(root)
 }
 
 assert_eq!(count_iter(500), 500);

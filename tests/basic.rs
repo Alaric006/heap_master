@@ -15,9 +15,9 @@ async fn count_async(n: i32, spawner: Spawner<'_>) -> i32 {
 
 fn count_iter(n: i32) -> i32 {
     let mut executor = Executor::new();
-    let spawner = executor.get_spawner();
+    let spawner = executor.spawner();
     let root = count_async(n, spawner);
-    executor.run_task(root)
+    executor.execute(root)
 }
 
 #[test]

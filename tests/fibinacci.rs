@@ -26,9 +26,9 @@ fn fibonacci() {
 
     fn fibonacci_iter(n: u32) -> u32 {
         let mut executor = Executor::new();
-        let spawner = executor.get_spawner();
+        let spawner = executor.spawner();
         let root = fibonacci_async(n, spawner);
-        executor.run_task(root)
+        executor.execute(root)
     }
 
     let num = 10;
