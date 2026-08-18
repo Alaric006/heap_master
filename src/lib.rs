@@ -88,12 +88,11 @@ impl<T> Future for HeapFuture<T> {
 type BoxedTask<'a> = Pin<Box<dyn Future<Output = ()> + 'a>>;
 type SharedTaskList<'a> = Rc<RefCell<Vec<BoxedTask<'a>>>>;
 
-/// Executor is the central type of this library. With simple, algorithmic, modifications a recursive, stack-unsafe function can be translated to stack-safe code.
-/// Executor is NOT tail-call optimized, and may still overflow the heap.
-/// To drive execution, ``Executor`` mantains a work_list that mimics that call stack
-/// The primary difference being that each segment corresponds not to a function call, but a sequential code segment deleniated by awaits.
-/// Any practical usage of Executor is entagled with [`Spawner`]
-/// See the crate level documentation for an example.
+/// Runtime designed to execute computebound recursive functions that may overflow the stack.
+/// Drives forward execution of "heapified" futures; mantains a heap-stored (for stackoverflow safety) worklist of such futures whose execution semantics ressembles the stack.
+/// Use [`Executor::spawner`] to access a handle that pushes to this list.
+/// Any practical usage of Executor is entagled with [`Spawner`].
+/// See crate-level documentation or [`Executor::execute()`]for an example.
 pub struct Executor<'a> {
     work_list: Vec<BoxedTask<'a>>,
     accumulated: SharedTaskList<'a>,
@@ -102,6 +101,34 @@ pub struct Executor<'a> {
 impl<'a> Executor<'a> {
     /// Executes a future to completion using a single-thread, returning the future's result.
     /// Designed to execute compute-bound tasks, NOT I/O operations as typical for most other asynchronous libraries.
+    /// ```rust
+    /// use heap_master::{Executor, Spawner};
+    ///
+    ///	async fn unsafe_factorial(n: u32) -> u32 {
+    ///        match n {
+    ///         0 | 1 => 1,
+    ///         // async recursion requires some form of indirection i.e [`Box::pin()`]
+    ///         _ => n * Box::pin(unsafe_factorial(n - 1)).await,
+    ///        }
+    /// }
+    ///
+    /// let mut executor = Executor::new();
+    /// let spawner = executor.spawner();
+    /// // Using [`Executor`] alone doesn't gurantee stack safety. This line will execute correctly, but could still overflow!
+    /// let unsafe_result = executor.execute(unsafe_factorial(5));
+    /// assert_eq!(unsafe_result, 120);
+    /// async fn safe_factorial(n: u32, spawner: Spawner<'_>) -> u32 {
+    ///     match n {
+    ///         0 | 1 => 1,
+    ///         _ => n * spawner.heapify(safe_factorial(n - 1, spawner.clone())).await,
+    ///     }
+    /// }
+    /// // Reusing executor is perfectly safe.
+    /// // Only in conjuction with proper use of spawner.heapify() will a function be made stack safe.
+    /// let safe_result = executor.execute(safe_factorial(5, executor.spawner()));
+    /// assert_eq!(safe_result, 120);
+    ///
+    /// ```
     pub fn execute<T: 'a>(&mut self, root: impl Future<Output = T>) -> T {
         let mut root = pin!(root);
         let waker = Waker::from(Arc::new(ThreadWaker()));
@@ -149,8 +176,7 @@ impl<'a> Executor<'a> {
         self.work_list.append(accumulated.deref_mut());
     }
 
-    /// Returns the [`Spawner`] object for this ``Executor``.
-    /// [`Spawner`]: #struct.Spawner
+    /// Returns the [`Spawner`] object for this [`Executor`].
     pub fn spawner(&self) -> Spawner<'a> {
         Spawner(self.accumulated.clone())
     }
