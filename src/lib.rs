@@ -71,6 +71,9 @@ struct ThreadWaker();
 impl Wake for ThreadWaker {
     fn wake(self: Arc<Self>) {}
 }
+pub fn no_op_waker() -> Waker {
+    Waker::from(Arc::new(ThreadWaker()))
+}
 
 /// Uses shared memory ``Option<T>`` to coordinate with executor whether future is ready or not.
 pub struct HeapFuture<T>(Rc<RefCell<Option<T>>>);
@@ -131,7 +134,7 @@ impl<'a> Executor<'a> {
     /// ```
     pub fn execute<T: 'a>(&mut self, root: impl Future<Output = T>) -> T {
         let mut root = pin!(root);
-        let waker = Waker::from(Arc::new(ThreadWaker()));
+        let waker = no_op_waker();
         let mut fut_ctx = Context::from_waker(&waker);
 
         loop {
@@ -145,7 +148,7 @@ impl<'a> Executor<'a> {
 
     // Executes all tasks in the work_stack in calling order
     fn execute_work_stack(&mut self) {
-        let waker = Waker::from(Arc::new(ThreadWaker()));
+        let waker = no_op_waker();
         let mut fut_ctx = Context::from_waker(&waker);
         loop {
             match self.work_list.last_mut() {
