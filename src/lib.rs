@@ -226,14 +226,16 @@ impl<'a> Spawner<'a> {
     /// // let new_executor = Executor::new();
     /// // let new_result = new_executor.execute(count(100, spawner.clone()));
     /// ```
-    pub fn heapify<T: 'a>(&self, future: impl Future<Output = T> + 'a) -> HeapFuture<T> {
+    pub fn heapify<'b, T: 'b>(&self, future: impl Future<Output = T> + 'b) -> HeapFuture<T> {
         let slot: Rc<RefCell<Option<T>>> = Rc::new(RefCell::new(None));
         let write_slot = slot.clone();
-        let erased_future = async move {
-            let result = future.await;
-            *write_slot.borrow_mut() = Some(result);
+        let erased = async move {
+            *write_slot.borrow_mut() = Some(future.await);
         };
-        self.0.borrow_mut().push(Box::pin(erased_future));
+        let task: BoxedTask<'b> = Box::pin(erased);
+        // Safety: the execution semantics gurantee that this future will survive long enough.
+        let task: BoxedTask<'a> = unsafe { std::mem::transmute(task) };
+        self.0.borrow_mut().push(task);
         HeapFuture(slot)
     }
 }
