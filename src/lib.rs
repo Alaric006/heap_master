@@ -5,7 +5,7 @@
 //! Most asynchronous libraries take advantage of this feature to pause the current segment and execute other code during I/O intensive operations.
 //! Instead, this library uses ``async`` to break down large function call trees into segments that may safely be executed without fear of blowing up the stack.
 //! # Practical Usage
-//! The previous sectoin provided helpful context to understand how to best use this library, but was predominantly abstract. Let's walk through an example to get a feel for the library!
+//! The previous section provided helpful context to understand how to best use this library, but was predominantly abstract. Let's walk through an example to get a feel for the library!
 //!
 //! ### Recursive Counting
 //!
@@ -95,7 +95,7 @@ type SharedTaskList<'a> = Rc<RefCell<Vec<BoxedTask<'a>>>>;
 /// Drives forward execution of "heapified" futures; mantains a heap-stored (for stackoverflow safety) worklist of such futures whose execution semantics ressembles the stack.
 /// Use [`Executor::spawner`] to access a handle that pushes to this list.
 /// Any practical usage of Executor is entagled with [`Spawner`].
-/// See crate-level documentation or [`Executor::execute()`]for an example.
+/// See crate-level documentation or [`Executor::execute()`] for an example.
 pub struct Executor<'a> {
     work_list: Vec<BoxedTask<'a>>,
     accumulated: SharedTaskList<'a>,
