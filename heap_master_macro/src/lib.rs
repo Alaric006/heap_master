@@ -2,7 +2,7 @@ use proc_macro::TokenStream;
 use proc_macro2::Span;
 use quote::quote;
 use syn::{
-    Arm, Block, Expr, FieldPat, ImplItemFn, ItemFn, Pat, Stmt, Token,
+    Arm, Block, Expr, FieldPat, FieldValue, ImplItemFn, ItemFn, Pat, Stmt, Token,
     parse::Parse,
     parse_macro_input,
     punctuated::Punctuated,
@@ -16,18 +16,18 @@ impl Parse for Parsed {
     // TODO: Make sure that const functions are not allowed
     fn parse(input: syn::parse::ParseStream) -> syn::Result<Self> {
         let f: Result<ItemFn, _> = input.parse();
-        if let Ok(itemFn) = f {
-            return Result::Ok(Parsed(itemFn));
+        if let Ok(item_fn) = f {
+            return Result::Ok(Parsed(item_fn));
         };
 
         let f: Result<ImplItemFn, _> = input.parse();
-        if let Ok(implFn) = f {
+        if let Ok(impl_fn) = f {
             return Result::Ok(Parsed(ItemFn {
-                attrs: implFn.attrs,
-                vis: implFn.vis,
-                modifiers: implFn.modifiers,
-                sig: implFn.sig,
-                block: Box::new(implFn.block),
+                attrs: impl_fn.attrs,
+                vis: impl_fn.vis,
+                modifiers: impl_fn.modifiers,
+                sig: impl_fn.sig,
+                block: Box::new(impl_fn.block),
             }));
         };
 
@@ -137,7 +137,6 @@ fn transform_expr(expr: syn::Expr) -> syn::Expr {
                 block: transformed_block,
             })
         }
-        // TODO: Think how to deal with await
         syn::Expr::Await(syn::ExprAwait {
             attrs,
             base,
@@ -182,13 +181,24 @@ fn transform_expr(expr: syn::Expr) -> syn::Expr {
                 block,
             })
         }
-        // TODO: Technically someone could call break with an expr, how the hell do I deal with this?
         syn::Expr::Break(syn::ExprBreak {
             attrs,
             break_token,
             label,
-            expr: expr_1,
-        }) => todo!(),
+            expr,
+        }) => {
+            let expr = match expr {
+                None => None,
+                Some(expr) => Some(Box::new(transform_expr(*expr))),
+            };
+
+            syn::Expr::Break(syn::ExprBreak {
+                attrs,
+                break_token,
+                label,
+                expr,
+            })
+        }
         // TODO: This is the big bad
         syn::Expr::Call(syn::ExprCall {
             attrs,
@@ -479,16 +489,168 @@ fn transform_expr(expr: syn::Expr) -> syn::Expr {
                 len,
             })
         }
-        syn::Expr::Return(expr_return) => todo!(),
-        syn::Expr::Struct(expr_struct) => todo!(),
-        syn::Expr::Try(expr_try) => todo!(),
-        syn::Expr::TryBlock(expr_try_block) => todo!(),
-        syn::Expr::Tuple(expr_tuple) => todo!(),
-        syn::Expr::Unary(expr_unary) => todo!(),
-        syn::Expr::Unsafe(expr_unsafe) => todo!(),
-        syn::Expr::Verbatim(token_stream) => todo!(),
-        syn::Expr::While(expr_while) => todo!(),
-        syn::Expr::Yield(expr_yield) => todo!(),
+        syn::Expr::Return(syn::ExprReturn {
+            attrs,
+            return_token,
+            expr,
+        }) => {
+            let expr = match expr {
+                None => None,
+                Some(expr) => Some(Box::new(transform_expr(*expr))),
+            };
+
+            syn::Expr::Return(syn::ExprReturn {
+                attrs,
+                return_token,
+                expr,
+            })
+        }
+        syn::Expr::Struct(syn::ExprStruct {
+            attrs,
+            qself,
+            path,
+            brace_token,
+            fields,
+            dot2_token,
+            rest,
+        }) => {
+            let rest = match rest {
+                None => None,
+                Some(expr) => Some(Box::new(transform_expr(*expr))),
+            };
+
+            let mut transformed_fields: Punctuated<FieldValue, Token![,]> = Punctuated::new();
+
+            for field in fields.into_iter() {
+                let FieldValue {
+                    attrs,
+                    member,
+                    colon_token,
+                    expr,
+                } = field;
+
+                let expr = transform_expr(expr);
+
+                let field = FieldValue {
+                    attrs,
+                    member,
+                    colon_token,
+                    expr,
+                };
+
+                transformed_fields.push(field);
+            }
+
+            syn::Expr::Struct(syn::ExprStruct {
+                attrs,
+                qself,
+                path,
+                brace_token,
+                fields: transformed_fields,
+                dot2_token,
+                rest,
+            })
+        }
+        syn::Expr::Try(syn::ExprTry {
+            attrs,
+            expr,
+            question_token,
+        }) => {
+            let expr = Box::new(transform_expr(*expr));
+
+            syn::Expr::Try(syn::ExprTry {
+                attrs,
+                expr,
+                question_token,
+            })
+        }
+        syn::Expr::TryBlock(syn::ExprTryBlock {
+            attrs,
+            try_token,
+            modifiers,
+            block,
+        }) => {
+            let block = transform_block(block);
+
+            syn::Expr::TryBlock(syn::ExprTryBlock {
+                attrs,
+                try_token,
+                modifiers,
+                block,
+            })
+        }
+        syn::Expr::Tuple(syn::ExprTuple {
+            attrs,
+            paren_token,
+            elems,
+        }) => {
+            let mut transformed_elems: Punctuated<Expr, Token![,]> = Punctuated::new();
+
+            for elem in elems.into_iter() {
+                let elem = transform_expr(elem);
+                transformed_elems.push(elem);
+            }
+
+            syn::Expr::Tuple(syn::ExprTuple {
+                attrs,
+                paren_token,
+                elems: transformed_elems,
+            })
+        }
+        syn::Expr::Unary(syn::ExprUnary { attrs, op, expr }) => {
+            let expr = Box::new(transform_expr(*expr));
+
+            syn::Expr::Unary(syn::ExprUnary { attrs, op, expr })
+        }
+        syn::Expr::Unsafe(syn::ExprUnsafe {
+            attrs,
+            unsafe_token,
+            block,
+        }) => {
+            let block = transform_block(block);
+
+            syn::Expr::Unsafe(syn::ExprUnsafe {
+                attrs,
+                unsafe_token,
+                block,
+            })
+        }
+        // TODO: Verify that passing through the token stream is the right call?
+        token_stream_expr @ syn::Expr::Verbatim(_) => token_stream_expr,
+        syn::Expr::While(syn::ExprWhile {
+            attrs,
+            label,
+            while_token,
+            cond,
+            body,
+        }) => {
+            let cond = Box::new(transform_expr(*cond));
+            let body = transform_block(body);
+
+            syn::Expr::While(syn::ExprWhile {
+                attrs,
+                label,
+                while_token,
+                cond,
+                body,
+            })
+        }
+        syn::Expr::Yield(syn::ExprYield {
+            attrs,
+            yield_token,
+            expr,
+        }) => {
+            let expr = match expr {
+                None => None,
+                Some(expr) => Some(Box::new(transform_expr(*expr))),
+            };
+
+            syn::Expr::Yield(syn::ExprYield {
+                attrs,
+                yield_token,
+                expr,
+            })
+        }
         _ => todo!(),
     }
 }
