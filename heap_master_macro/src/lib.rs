@@ -57,13 +57,58 @@ fn transform_block(mut block: syn::Block, flow: CodeFlow) -> syn::Block {
 
 fn transform_stmt(mut stmt: Stmt, flow: CodeFlow) -> Stmt {
     match stmt {
-        Stmt::Local(local) => todo!(),
+        Stmt::Local(local) => {
+            let local = transform_local(local, flow);
+            Stmt::Local(local)
+        }
         Stmt::Item(item) => todo!(),
         Stmt::Expr(expr, semi) => {
             let expr = transform_expr(expr, flow);
             Stmt::Expr(expr, semi)
         }
         stmt_macro @ Stmt::Macro(_) => stmt_macro, // Pass macros through, should not be used
+    }
+}
+
+fn transform_local(local: syn::Local, flow: CodeFlow) -> syn::Local {
+    let syn::Local {
+        attrs,
+        let_token,
+        modifiers,
+        pat,
+        init,
+        semi_token,
+    } = local;
+
+    let pat = transform_pat(pat, flow);
+    let init: Option<syn::LocalInit> = match init {
+        None => None,
+        Some(syn::LocalInit {
+            eq_token,
+            expr,
+            diverge,
+        }) => {
+            let expr = Box::new(transform_expr(*expr, flow));
+            let diverge = match diverge {
+                Some((else_tok, expr)) => Some((else_tok, Box::new(transform_expr(*expr, flow)))),
+                None => None,
+            };
+
+            Some(syn::LocalInit {
+                eq_token,
+                expr,
+                diverge,
+            })
+        }
+    };
+
+    syn::Local {
+        attrs,
+        let_token,
+        modifiers,
+        pat,
+        init,
+        semi_token,
     }
 }
 
