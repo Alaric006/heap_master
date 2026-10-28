@@ -4,7 +4,7 @@ use quote::quote;
 use syn::{
     Arm, Block, Expr, FieldPat, FieldValue, ImplItemFn, ItemFn, Pat, Stmt, Token,
     parse::Parse,
-    parse_macro_input,
+    parse_macro_input, parse_quote,
     punctuated::Punctuated,
     token::{Comma, Or},
 };
@@ -17,6 +17,21 @@ enum CodeFlow {
     Linear, // aka normal sequential codeflow
     Async,  // Asynchronous flow, may be paused & resumed at await points
     Const,  // Code is used to evaluate a compile-time constant
+}
+
+impl CodeFlow {
+    /// Infers the codeflow type based on the function signature
+    fn infer(sig: &syn::Signature) -> Self {
+        // Const and async (for now) should be mutually exclusive
+        // (There are some open RFCs that might change that)
+        if sig.constness.is_some() {
+            return CodeFlow::Const;
+        }
+        if sig.asyncness.is_some() {
+            return CodeFlow::Async;
+        }
+        return CodeFlow::Linear;
+    }
 }
 
 impl Parse for Parsed {
@@ -44,6 +59,29 @@ impl Parse for Parsed {
     }
 }
 
+impl Parsed {
+    fn transform(self) -> Self {
+        let syn::ItemFn {
+            attrs,
+            vis,
+            modifiers,
+            sig,
+            block,
+        } = self.0;
+        let flow = CodeFlow::infer(&sig);
+
+        let block = Box::new(transform_block(*block, flow));
+
+        return Parsed(syn::ItemFn {
+            attrs,
+            vis,
+            modifiers,
+            sig,
+            block,
+        });
+    }
+}
+
 fn transform_block(mut block: syn::Block, flow: CodeFlow) -> syn::Block {
     let mut transformed_stmts: Vec<syn::Stmt> = vec![];
 
@@ -55,18 +93,19 @@ fn transform_block(mut block: syn::Block, flow: CodeFlow) -> syn::Block {
     block
 }
 
-fn transform_stmt(mut stmt: Stmt, flow: CodeFlow) -> Stmt {
+fn transform_stmt(stmt: Stmt, flow: CodeFlow) -> Stmt {
     match stmt {
         Stmt::Local(local) => {
             let local = transform_local(local, flow);
             Stmt::Local(local)
         }
-        Stmt::Item(item) => todo!(),
+        // TODO: For now pass through modules. Is there ever a case where we might need to parse the entire module?
+        stmt_item @ Stmt::Item(_) => stmt_item,
         Stmt::Expr(expr, semi) => {
             let expr = transform_expr(expr, flow);
             Stmt::Expr(expr, semi)
         }
-        stmt_macro @ Stmt::Macro(_) => stmt_macro, // Pass macros through, should not be used
+        Stmt::Macro(stmt_macro) => transform_stmt_macro(stmt_macro), // Pass macros through, should not be used
     }
 }
 
@@ -402,7 +441,7 @@ fn transform_expr(expr: syn::Expr, flow: CodeFlow) -> syn::Expr {
                 body,
             })
         }
-        syn::Expr::Macro(expr_macro) => todo!(),
+        syn::Expr::Macro(expr_macro) => transform_expr_macro(expr_macro),
         syn::Expr::Match(syn::ExprMatch {
             attrs,
             match_token,
@@ -928,14 +967,44 @@ fn transform_pat(pat: syn::Pat, flow: CodeFlow) -> syn::Pat {
     }
 }
 
-/**
- * Potential Issues to scan:
- * Support for calls inside a macro?
-**/
-
 #[proc_macro_attribute]
 pub fn heapify(_attr: proc_macro::TokenStream, item: proc_macro::TokenStream) -> TokenStream {
     let input = parse_macro_input!(item as Parsed);
 
-    TokenStream::from(quote!(input))
+    let output = input.transform().0;
+
+    TokenStream::from(quote!(output))
+}
+
+/// Transforms a stmt_macro into the appropriate call
+fn transform_stmt_macro(stmt_macro: syn::StmtMacro) -> syn::Stmt {
+    if is_heap_call_macro(&stmt_macro.mac) {
+        let stmt: Stmt = parse_quote! {println!("heap_call()")};
+        stmt
+    } else {
+        syn::Stmt::Macro(stmt_macro)
+    }
+}
+
+fn transform_expr_macro(expr_macro: syn::ExprMacro) -> syn::Expr {
+    if is_heap_call_macro(&expr_macro.mac) {
+        let expr: syn::Expr = syn::parse2(expr_macro.mac.tokens).unwrap();
+        expr
+    } else {
+        syn::Expr::Macro(expr_macro)
+    }
+}
+
+/// Given a [``Macro``] object, determines whether the macro is a "heap_call" invocation
+fn is_heap_call_macro(mac: &syn::Macro) -> bool {
+    let syn::Macro { path, .. } = mac;
+    let last = path.segments.last();
+
+    let Some(seg) = last else { return false };
+
+    if seg.ident == "heap_call" {
+        return true;
+    }
+
+    false
 }
