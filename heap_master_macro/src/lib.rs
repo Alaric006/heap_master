@@ -2,10 +2,11 @@ use proc_macro::TokenStream;
 use proc_macro2::Span;
 use quote::quote;
 use syn::{
-    Arm, Block, Expr, FieldPat, FieldValue, ImplItemFn, ItemFn, Pat, Stmt, Token,
+    Arm, Expr, FieldPat, FieldValue, ImplItemFn, ItemFn, Pat, Stmt, Token,
     parse::Parse,
     parse_macro_input, parse_quote,
     punctuated::Punctuated,
+    spanned::Spanned,
     token::{Comma, Or},
 };
 
@@ -30,7 +31,7 @@ impl CodeFlow {
         if sig.asyncness.is_some() {
             return CodeFlow::Async;
         }
-        return CodeFlow::Linear;
+        CodeFlow::Linear
     }
 }
 
@@ -55,12 +56,12 @@ impl Parse for Parsed {
 
         let error: syn::Error =
             syn::Error::new(Span::call_site(), "Macro does not work on this item");
-        return syn::Result::Err(error);
+        syn::Result::Err(error)
     }
 }
 
 impl Parsed {
-    fn transform(self) -> syn::Result<Self> {
+    fn transform(self) -> syn::Result<proc_macro2::TokenStream> {
         let syn::ItemFn {
             attrs,
             vis,
@@ -72,13 +73,15 @@ impl Parsed {
 
         let block = Box::new(transform_block(*block, flow)?);
 
-        return syn::Result::Ok(Parsed(syn::ItemFn {
+        let transformed_func = syn::ItemFn {
             attrs,
             vis,
             modifiers,
             sig,
             block,
-        }));
+        };
+
+        syn::Result::Ok(quote! {#transformed_func})
     }
 }
 
@@ -259,13 +262,13 @@ fn transform_expr(expr: syn::Expr, flow: CodeFlow) -> syn::Result<syn::Expr> {
                 expr,
             })
         }
-        // TODO: This is the big bad
-        syn::Expr::Call(syn::ExprCall {
-            attrs,
-            func,
-            paren_token,
-            args,
-        }) => todo!(),
+        expr_call @ syn::Expr::Call(_) => {
+            // TODO: Implement
+            return syn::Result::Err(syn::Error::new(
+                expr_call.span(),
+                "We do not support ExprCalls at the moment",
+            ));
+        }
         syn::Expr::Cast(syn::ExprCast {
             attrs,
             expr,
@@ -281,20 +284,13 @@ fn transform_expr(expr: syn::Expr, flow: CodeFlow) -> syn::Result<syn::Expr> {
                 ty,
             })
         }
-        // TODO: wtf?
-        syn::Expr::Closure(syn::ExprClosure {
-            attrs,
-            lifetimes,
-            modifiers,
-            constness,
-            asyncness,
-            capture,
-            inputs_begin,
-            inputs,
-            inputs_end,
-            output,
-            body,
-        }) => todo!(),
+        expr_closure @ syn::Expr::Closure(_) => {
+            // TODO: Implement
+            return syn::Result::Err(syn::Error::new(
+                expr_closure.span(),
+                "We do not support closures at the moment!",
+            ));
+        }
         syn::Expr::Const(syn::PatConst {
             attrs,
             const_token,
@@ -478,7 +474,13 @@ fn transform_expr(expr: syn::Expr, flow: CodeFlow) -> syn::Result<syn::Expr> {
             })
         }
         // TODO: This one is also bad
-        syn::Expr::MethodCall(expr_method_call) => todo!(),
+        method_call @ syn::Expr::MethodCall(_) => {
+            // TODO: Implement
+            return syn::Result::Err(syn::Error::new(
+                method_call.span(),
+                "We do not support method calls at the moment.",
+            ));
+        }
         syn::Expr::Paren(syn::ExprParen {
             attrs,
             paren_token,
@@ -516,13 +518,13 @@ fn transform_expr(expr: syn::Expr, flow: CodeFlow) -> syn::Result<syn::Expr> {
             })
         }
         // TODO: Warn for using this is ExprRawAddr?
-        syn::Expr::RawAddr(syn::ExprRawAddr {
-            attrs,
-            and_token,
-            raw,
-            mutability,
-            expr,
-        }) => todo!(),
+        raw_addr @ syn::Expr::RawAddr(_) => {
+            // TODO: Implement
+            return syn::Result::Err(syn::Error::new(
+                raw_addr.span(),
+                "We do not support raw addresses at the moment.",
+            ));
+        }
         syn::Expr::Reference(syn::ExprReference {
             attrs,
             and_token,
@@ -719,7 +721,13 @@ fn transform_expr(expr: syn::Expr, flow: CodeFlow) -> syn::Result<syn::Expr> {
                 expr,
             })
         }
-        _ => todo!(),
+        unknown => {
+            let err_msg = "You have encountered an unknown syntax AST node that the heap_master crate doesn't \
+		        know how to transform. \
+			    Rust is a constantly evolving language, so we'll sometimes see new features that aren't yet supported. \
+			    Please make an issue on the heap_master Github.";
+            return syn::Result::Err(syn::Error::new(unknown.span(), err_msg));
+        }
     };
 
     syn::Result::Ok(transformed_expr)
@@ -778,8 +786,12 @@ fn transform_pat(pat: syn::Pat, flow: CodeFlow) -> syn::Result<syn::Pat> {
             })
         }
         pat_lit @ syn::Pat::Lit(_) => pat_lit,
-        syn::Pat::Macro(syn::PatMacro { attrs, mac }) => {
-            todo!()
+        pat_macro @ syn::Pat::Macro(_) => {
+            // TODO: Research this more
+            return syn::Result::Err(syn::Error::new(
+                pat_macro.span(),
+                "We do not support macro patterns at the moment.",
+            ));
         }
         syn::Pat::Or(syn::PatOr {
             attrs,
@@ -971,9 +983,10 @@ pub fn heapify(_attr: proc_macro::TokenStream, item: proc_macro::TokenStream) ->
 
     let output = input.transform();
 
-    TokenStream::from(quote!(
-        fn hello_world() {}
-    ))
+    let output_tokenstream: TokenStream =
+        output.unwrap_or_else(syn::Error::into_compile_error).into();
+
+    output_tokenstream
 }
 
 /// Transforms a stmt_macro into the appropriate call
