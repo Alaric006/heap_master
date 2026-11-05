@@ -488,13 +488,33 @@ fn transform_expr(expr: syn::Expr, flow: CodeFlow) -> syn::Result<syn::Expr> {
                 arms: transformed_arms,
             })
         }
-        // TODO: This one is also bad
-        method_call @ syn::Expr::MethodCall(_) => {
-            // TODO: Implement
-            return syn::Result::Err(syn::Error::new(
-                method_call.span(),
-                "We do not support method calls at the moment.",
-            ));
+        syn::Expr::MethodCall(syn::ExprMethodCall {
+            attrs,
+            receiver,
+            dot_token,
+            method,
+            turbofish,
+            paren_token,
+            args,
+        }) => {
+            let transformed_receiver = Box::new(transform_expr(*receiver, flow)?);
+
+            let mut transformed_args: Punctuated<Expr, Comma> = Punctuated::new();
+
+            for arg in args.into_iter() {
+                let transformed_arg = transform_expr(arg, flow)?;
+                transformed_args.push(transformed_arg);
+            }
+
+            syn::Expr::MethodCall(syn::ExprMethodCall {
+                attrs,
+                receiver: transformed_receiver,
+                dot_token,
+                method,
+                turbofish,
+                paren_token,
+                args: transformed_args,
+            })
         }
         syn::Expr::Paren(syn::ExprParen {
             attrs,
