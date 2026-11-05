@@ -262,12 +262,27 @@ fn transform_expr(expr: syn::Expr, flow: CodeFlow) -> syn::Result<syn::Expr> {
                 expr,
             })
         }
-        expr_call @ syn::Expr::Call(_) => {
-            // TODO: Implement
-            return syn::Result::Err(syn::Error::new(
-                expr_call.span(),
-                "We do not support ExprCalls at the moment",
-            ));
+        syn::Expr::Call(syn::ExprCall {
+            attrs,
+            func,
+            paren_token,
+            args,
+        }) => {
+            let mut transformed_args: Punctuated<Expr, Comma> = Punctuated::new();
+
+            for arg in args.into_iter() {
+                let transformed_arg = transform_expr(arg, flow)?;
+                transformed_args.push(transformed_arg);
+            }
+
+            let transformed_func = Box::new(transform_expr(*func, flow)?);
+
+            syn::Expr::Call(syn::ExprCall {
+                attrs,
+                func: transformed_func,
+                paren_token,
+                args: transformed_args,
+            })
         }
         syn::Expr::Cast(syn::ExprCast {
             attrs,
