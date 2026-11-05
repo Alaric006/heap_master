@@ -552,13 +552,22 @@ fn transform_expr(expr: syn::Expr, flow: CodeFlow) -> syn::Result<syn::Expr> {
                 end,
             })
         }
-        // TODO: Warn for using this is ExprRawAddr?
-        raw_addr @ syn::Expr::RawAddr(_) => {
-            // TODO: Implement
-            return syn::Result::Err(syn::Error::new(
-                raw_addr.span(),
-                "We do not support raw addresses at the moment.",
-            ));
+        syn::Expr::RawAddr(syn::ExprRawAddr {
+            attrs,
+            and_token,
+            raw,
+            mutability,
+            expr,
+        }) => {
+            let transformed_expr = Box::new(transform_expr(*expr, flow)?);
+
+            syn::Expr::RawAddr(syn::ExprRawAddr {
+                attrs,
+                and_token,
+                raw,
+                mutability,
+                expr: transformed_expr,
+            })
         }
         syn::Expr::Reference(syn::ExprReference {
             attrs,
