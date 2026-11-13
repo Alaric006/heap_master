@@ -36,12 +36,13 @@ impl HeapMasterCodeEnv {
         Self(Option::Some(prob_env))
     }
 
+    #[allow(dead_code)]
     fn clean_env() -> Self {
         Self(Option::None)
     }
 
     fn get_env(self) -> Option<ProblemCodeEnv> {
-        return self.0;
+        self.0
     }
 }
 
@@ -313,12 +314,47 @@ fn transform_expr(expr: syn::Expr, code_env: HeapMasterCodeEnv) -> syn::Result<s
                 ty,
             })
         }
-        expr_closure @ syn::Expr::Closure(_) => {
-            // TODO: Implement
-            return syn::Result::Err(syn::Error::new(
-                expr_closure.span(),
-                "We do not support closures at the moment!",
-            ));
+        syn::Expr::Closure(syn::ExprClosure {
+            attrs,
+            lifetimes,
+            modifiers,
+            constness,
+            asyncness,
+            capture,
+            inputs_begin,
+            inputs,
+            inputs_end,
+            output,
+            body,
+        }) => {
+            let mut transformed_inputs: Punctuated<syn::Pat, Token![,]> = Punctuated::new();
+
+            for input in inputs.into_iter() {
+                let transformed_input = transform_pat(
+                    input,
+                    HeapMasterCodeEnv::problem_env(ProblemCodeEnv::Closure),
+                )?;
+                transformed_inputs.push(transformed_input);
+            }
+
+            let transformed_body: Box<Expr> = Box::new(transform_expr(
+                *body,
+                HeapMasterCodeEnv::problem_env(ProblemCodeEnv::Closure),
+            )?);
+
+            syn::Expr::Closure(syn::ExprClosure {
+                attrs,
+                lifetimes,
+                modifiers,
+                constness,
+                asyncness,
+                capture,
+                inputs_begin,
+                inputs: transformed_inputs,
+                inputs_end,
+                output,
+                body: transformed_body,
+            })
         }
         syn::Expr::Const(syn::PatConst {
             attrs,
@@ -1081,7 +1117,7 @@ fn transform_stmt_macro(
         if let Some(problem_env) = code_env.get_env() {
             return syn::Result::Err(heap_call_macro_error(stmt_macro.span(), problem_env));
         }
-        let stmt: Stmt = parse_quote! {println!("heap_call()")};
+        let stmt: Stmt = parse_quote! {println!("heap_call()");};
         stmt
     } else {
         syn::Stmt::Macro(stmt_macro)
