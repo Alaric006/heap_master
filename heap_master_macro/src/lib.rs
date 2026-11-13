@@ -13,25 +13,35 @@ use syn::{
 // A parsed function, for now a syn ItemFn or ImplItemFn
 struct Parsed(ItemFn);
 
-#[derive(Clone, Copy)]
-enum CodeFlow {
-    Linear, // aka normal sequential codeflow
-    Async,  // Asynchronous flow, may be paused & resumed at await points
-    Const,  // Code is used to evaluate a compile-time constant
+/// Keeps track of encapsulating environment that are invalid to specify a heap_call within
+#[derive(Copy, Clone)]
+enum ProblemCodeEnv {
+    Closure, // Code is encapsulated in a closure
+    Const,   // Code is used to evaluate a compile-time constant
 }
 
-impl CodeFlow {
-    /// Infers the codeflow type based on the function signature
+#[derive(Copy, Clone)]
+struct HeapMasterCodeEnv(Option<ProblemCodeEnv>);
+
+impl HeapMasterCodeEnv {
     fn infer(sig: &syn::Signature) -> Self {
-        // Const and async (for now) are mutually exclusive
-        // (There are some open RFCs that might change that)
         if sig.constness.is_some() {
-            return CodeFlow::Const;
+            return Self(Option::Some(ProblemCodeEnv::Const));
         }
-        if sig.asyncness.is_some() {
-            return CodeFlow::Async;
-        }
-        CodeFlow::Linear
+
+        Self(Option::None)
+    }
+
+    fn problem_env(prob_env: ProblemCodeEnv) -> Self {
+        Self(Option::Some(prob_env))
+    }
+
+    fn clean_env() -> Self {
+        Self(Option::None)
+    }
+
+    fn get_env(self) -> Option<ProblemCodeEnv> {
+        return self.0;
     }
 }
 
@@ -69,9 +79,9 @@ impl Parsed {
             sig,
             block,
         } = self.0;
-        let flow = CodeFlow::infer(&sig);
+        let code_env = HeapMasterCodeEnv::infer(&sig);
 
-        let block = Box::new(transform_block(*block, flow)?);
+        let block = Box::new(transform_block(*block, code_env)?);
 
         let transformed_func = syn::ItemFn {
             attrs,
@@ -85,28 +95,30 @@ impl Parsed {
     }
 }
 
-fn transform_block(mut block: syn::Block, flow: CodeFlow) -> syn::Result<syn::Block> {
+fn transform_block(mut block: syn::Block, code_env: HeapMasterCodeEnv) -> syn::Result<syn::Block> {
     let mut transformed_stmts: Vec<syn::Stmt> = vec![];
 
     for stmt in block.stmts {
-        transformed_stmts.push(transform_stmt(stmt, flow)?);
+        transformed_stmts.push(transform_stmt(stmt, code_env)?);
     }
 
     block.stmts = transformed_stmts;
     syn::Result::Ok(block)
 }
 
-fn transform_stmt(stmt: Stmt, flow: CodeFlow) -> syn::Result<Stmt> {
+fn transform_stmt(stmt: Stmt, code_env: HeapMasterCodeEnv) -> syn::Result<Stmt> {
     match stmt {
-        Stmt::Local(local) => syn::Result::Ok(Stmt::Local(transform_local(local, flow)?)),
+        Stmt::Local(local) => syn::Result::Ok(Stmt::Local(transform_local(local, code_env)?)),
         // TODO: For now pass through modules. Is there ever a case where we might need to parse the entire module?
         stmt_item @ Stmt::Item(_) => syn::Result::Ok(stmt_item),
-        Stmt::Expr(expr, semi) => syn::Result::Ok(Stmt::Expr(transform_expr(expr, flow)?, semi)),
-        Stmt::Macro(stmt_macro) => transform_stmt_macro(stmt_macro),
+        Stmt::Expr(expr, semi) => {
+            syn::Result::Ok(Stmt::Expr(transform_expr(expr, code_env)?, semi))
+        }
+        Stmt::Macro(stmt_macro) => transform_stmt_macro(stmt_macro, code_env),
     }
 }
 
-fn transform_local(local: syn::Local, flow: CodeFlow) -> syn::Result<syn::Local> {
+fn transform_local(local: syn::Local, code_env: HeapMasterCodeEnv) -> syn::Result<syn::Local> {
     let syn::Local {
         attrs,
         let_token,
@@ -116,7 +128,7 @@ fn transform_local(local: syn::Local, flow: CodeFlow) -> syn::Result<syn::Local>
         semi_token,
     } = local;
 
-    let pat = transform_pat(pat, flow)?;
+    let pat = transform_pat(pat, code_env)?;
     let init: Option<syn::LocalInit> = match init {
         None => None,
         Some(syn::LocalInit {
@@ -124,9 +136,11 @@ fn transform_local(local: syn::Local, flow: CodeFlow) -> syn::Result<syn::Local>
             expr,
             diverge,
         }) => {
-            let expr = Box::new(transform_expr(*expr, flow)?);
+            let expr = Box::new(transform_expr(*expr, code_env)?);
             let diverge = match diverge {
-                Some((else_tok, expr)) => Some((else_tok, Box::new(transform_expr(*expr, flow)?))),
+                Some((else_tok, expr)) => {
+                    Some((else_tok, Box::new(transform_expr(*expr, code_env)?)))
+                }
                 None => None,
             };
 
@@ -148,7 +162,7 @@ fn transform_local(local: syn::Local, flow: CodeFlow) -> syn::Result<syn::Local>
     })
 }
 
-fn transform_expr(expr: syn::Expr, flow: CodeFlow) -> syn::Result<syn::Expr> {
+fn transform_expr(expr: syn::Expr, code_env: HeapMasterCodeEnv) -> syn::Result<syn::Expr> {
     let transformed_expr = match expr {
         syn::Expr::Array(syn::ExprArray {
             attrs,
@@ -158,7 +172,7 @@ fn transform_expr(expr: syn::Expr, flow: CodeFlow) -> syn::Result<syn::Expr> {
             let mut transformed: Punctuated<Expr, Comma> = Punctuated::new();
 
             for elem in elems {
-                transformed.push(transform_expr(elem, flow)?);
+                transformed.push(transform_expr(elem, code_env)?);
             }
 
             syn::Expr::Array(syn::ExprArray {
@@ -173,8 +187,8 @@ fn transform_expr(expr: syn::Expr, flow: CodeFlow) -> syn::Result<syn::Expr> {
             eq_token,
             right,
         }) => {
-            let left = Box::new(transform_expr(*left, flow)?);
-            let right = Box::new(transform_expr(*right, flow)?);
+            let left = Box::new(transform_expr(*left, code_env)?);
+            let right = Box::new(transform_expr(*right, code_env)?);
 
             syn::Expr::Assign(syn::ExprAssign {
                 attrs,
@@ -190,7 +204,7 @@ fn transform_expr(expr: syn::Expr, flow: CodeFlow) -> syn::Result<syn::Expr> {
             modifiers,
             block,
         }) => {
-            let transformed_block = transform_block(block, CodeFlow::Async)?;
+            let transformed_block = transform_block(block, code_env)?;
 
             syn::Expr::Async(syn::ExprAsync {
                 attrs,
@@ -206,7 +220,7 @@ fn transform_expr(expr: syn::Expr, flow: CodeFlow) -> syn::Result<syn::Expr> {
             dot_token,
             await_token,
         }) => {
-            let base = Box::new(transform_expr(*base, flow)?);
+            let base = Box::new(transform_expr(*base, code_env)?);
 
             syn::Expr::Await(syn::ExprAwait {
                 attrs,
@@ -221,8 +235,8 @@ fn transform_expr(expr: syn::Expr, flow: CodeFlow) -> syn::Result<syn::Expr> {
             op,
             right,
         }) => {
-            let left = Box::new(transform_expr(*left, flow)?);
-            let right = Box::new(transform_expr(*right, flow)?);
+            let left = Box::new(transform_expr(*left, code_env)?);
+            let right = Box::new(transform_expr(*right, code_env)?);
 
             syn::Expr::Binary(syn::ExprBinary {
                 attrs,
@@ -236,7 +250,7 @@ fn transform_expr(expr: syn::Expr, flow: CodeFlow) -> syn::Result<syn::Expr> {
             label,
             block,
         }) => {
-            let block = transform_block(block, flow)?;
+            let block = transform_block(block, code_env)?;
 
             syn::Expr::Block(syn::ExprBlock {
                 attrs,
@@ -252,7 +266,7 @@ fn transform_expr(expr: syn::Expr, flow: CodeFlow) -> syn::Result<syn::Expr> {
         }) => {
             let expr = match expr {
                 None => None,
-                Some(expr) => Some(Box::new(transform_expr(*expr, flow)?)),
+                Some(expr) => Some(Box::new(transform_expr(*expr, code_env)?)),
             };
 
             syn::Expr::Break(syn::ExprBreak {
@@ -271,11 +285,11 @@ fn transform_expr(expr: syn::Expr, flow: CodeFlow) -> syn::Result<syn::Expr> {
             let mut transformed_args: Punctuated<Expr, Comma> = Punctuated::new();
 
             for arg in args.into_iter() {
-                let transformed_arg = transform_expr(arg, flow)?;
+                let transformed_arg = transform_expr(arg, code_env)?;
                 transformed_args.push(transformed_arg);
             }
 
-            let transformed_func = Box::new(transform_expr(*func, flow)?);
+            let transformed_func = Box::new(transform_expr(*func, code_env)?);
 
             syn::Expr::Call(syn::ExprCall {
                 attrs,
@@ -290,7 +304,7 @@ fn transform_expr(expr: syn::Expr, flow: CodeFlow) -> syn::Result<syn::Expr> {
             as_token,
             ty,
         }) => {
-            let expr = Box::new(transform_expr(*expr, flow)?);
+            let expr = Box::new(transform_expr(*expr, code_env)?);
 
             syn::Expr::Cast(syn::ExprCast {
                 attrs,
@@ -312,7 +326,8 @@ fn transform_expr(expr: syn::Expr, flow: CodeFlow) -> syn::Result<syn::Expr> {
             modifiers,
             block,
         }) => {
-            let block = transform_block(block, CodeFlow::Const)?;
+            let block =
+                transform_block(block, HeapMasterCodeEnv::problem_env(ProblemCodeEnv::Const))?;
 
             syn::Expr::Const(syn::PatConst {
                 attrs,
@@ -328,7 +343,7 @@ fn transform_expr(expr: syn::Expr, flow: CodeFlow) -> syn::Result<syn::Expr> {
             dot_token,
             member,
         }) => {
-            let base = Box::new(transform_expr(*base, flow)?);
+            let base = Box::new(transform_expr(*base, code_env)?);
 
             syn::Expr::Field(syn::ExprField {
                 attrs,
@@ -346,9 +361,9 @@ fn transform_expr(expr: syn::Expr, flow: CodeFlow) -> syn::Result<syn::Expr> {
             expr,
             body,
         }) => {
-            let expr = Box::new(transform_expr(*expr, flow)?);
-            let pat = Box::new(transform_pat(*pat, flow)?);
-            let body = transform_block(body, flow)?;
+            let expr = Box::new(transform_expr(*expr, code_env)?);
+            let pat = Box::new(transform_pat(*pat, code_env)?);
+            let body = transform_block(body, code_env)?;
 
             syn::Expr::ForLoop(syn::ExprForLoop {
                 attrs,
@@ -365,7 +380,7 @@ fn transform_expr(expr: syn::Expr, flow: CodeFlow) -> syn::Result<syn::Expr> {
             group_token,
             expr,
         }) => {
-            let expr = Box::new(transform_expr(*expr, flow)?);
+            let expr = Box::new(transform_expr(*expr, code_env)?);
 
             syn::Expr::Group(syn::ExprGroup {
                 attrs,
@@ -380,11 +395,13 @@ fn transform_expr(expr: syn::Expr, flow: CodeFlow) -> syn::Result<syn::Expr> {
             then_branch,
             else_branch,
         }) => {
-            let cond = Box::new(transform_expr(*cond, flow)?);
-            let then_branch = transform_block(then_branch, flow)?;
+            let cond = Box::new(transform_expr(*cond, code_env)?);
+            let then_branch = transform_block(then_branch, code_env)?;
             let else_branch = match else_branch {
                 None => None,
-                Some((else_tok, expr)) => Some((else_tok, Box::new(transform_expr(*expr, flow)?))),
+                Some((else_tok, expr)) => {
+                    Some((else_tok, Box::new(transform_expr(*expr, code_env)?)))
+                }
             };
 
             syn::Expr::If(syn::ExprIf {
@@ -401,8 +418,8 @@ fn transform_expr(expr: syn::Expr, flow: CodeFlow) -> syn::Result<syn::Expr> {
             bracket_token,
             index,
         }) => {
-            let expr = Box::new(transform_expr(*expr, flow)?);
-            let index = Box::new(transform_expr(*index, flow)?);
+            let expr = Box::new(transform_expr(*expr, code_env)?);
+            let index = Box::new(transform_expr(*index, code_env)?);
 
             syn::Expr::Index(syn::ExprIndex {
                 attrs,
@@ -419,8 +436,8 @@ fn transform_expr(expr: syn::Expr, flow: CodeFlow) -> syn::Result<syn::Expr> {
             eq_token,
             expr,
         }) => {
-            let pat = Box::new(transform_pat(*pat, flow)?);
-            let expr = Box::new(transform_expr(*expr, flow)?);
+            let pat = Box::new(transform_pat(*pat, code_env)?);
+            let expr = Box::new(transform_expr(*expr, code_env)?);
 
             syn::Expr::Let(syn::ExprLet {
                 attrs,
@@ -437,7 +454,7 @@ fn transform_expr(expr: syn::Expr, flow: CodeFlow) -> syn::Result<syn::Expr> {
             loop_token,
             body,
         }) => {
-            let body = transform_block(body, flow)?;
+            let body = transform_block(body, code_env)?;
 
             syn::Expr::Loop(syn::ExprLoop {
                 attrs,
@@ -446,7 +463,7 @@ fn transform_expr(expr: syn::Expr, flow: CodeFlow) -> syn::Result<syn::Expr> {
                 body,
             })
         }
-        syn::Expr::Macro(expr_macro) => transform_expr_macro(expr_macro)?,
+        syn::Expr::Macro(expr_macro) => transform_expr_macro(expr_macro, code_env)?,
         syn::Expr::Match(syn::ExprMatch {
             attrs,
             match_token,
@@ -454,7 +471,7 @@ fn transform_expr(expr: syn::Expr, flow: CodeFlow) -> syn::Result<syn::Expr> {
             brace_token,
             arms,
         }) => {
-            let expr = Box::new(transform_expr(*expr, flow)?);
+            let expr = Box::new(transform_expr(*expr, code_env)?);
             let mut transformed_arms: Vec<syn::Arm> = vec![];
 
             for arm in arms.into_iter() {
@@ -466,8 +483,8 @@ fn transform_expr(expr: syn::Expr, flow: CodeFlow) -> syn::Result<syn::Expr> {
                     comma,
                 } = arm;
 
-                let pat = transform_pat(pat, flow)?;
-                let body = Box::new(transform_expr(*body, flow)?);
+                let pat = transform_pat(pat, code_env)?;
+                let body = Box::new(transform_expr(*body, code_env)?);
 
                 let arm = Arm {
                     attrs,
@@ -497,12 +514,12 @@ fn transform_expr(expr: syn::Expr, flow: CodeFlow) -> syn::Result<syn::Expr> {
             paren_token,
             args,
         }) => {
-            let transformed_receiver = Box::new(transform_expr(*receiver, flow)?);
+            let transformed_receiver = Box::new(transform_expr(*receiver, code_env)?);
 
             let mut transformed_args: Punctuated<Expr, Comma> = Punctuated::new();
 
             for arg in args.into_iter() {
-                let transformed_arg = transform_expr(arg, flow)?;
+                let transformed_arg = transform_expr(arg, code_env)?;
                 transformed_args.push(transformed_arg);
             }
 
@@ -521,7 +538,7 @@ fn transform_expr(expr: syn::Expr, flow: CodeFlow) -> syn::Result<syn::Expr> {
             paren_token,
             expr,
         }) => {
-            let expr = Box::new(transform_expr(*expr, flow)?);
+            let expr = Box::new(transform_expr(*expr, code_env)?);
 
             syn::Expr::Paren(syn::ExprParen {
                 attrs,
@@ -538,11 +555,11 @@ fn transform_expr(expr: syn::Expr, flow: CodeFlow) -> syn::Result<syn::Expr> {
         }) => {
             let start = match start {
                 None => None,
-                Some(start) => Some(Box::new(transform_expr(*start, flow)?)),
+                Some(start) => Some(Box::new(transform_expr(*start, code_env)?)),
             };
             let end = match end {
                 None => None,
-                Some(end) => Some(Box::new(transform_expr(*end, flow)?)),
+                Some(end) => Some(Box::new(transform_expr(*end, code_env)?)),
             };
 
             syn::Expr::Range(syn::PatRange {
@@ -559,7 +576,7 @@ fn transform_expr(expr: syn::Expr, flow: CodeFlow) -> syn::Result<syn::Expr> {
             mutability,
             expr,
         }) => {
-            let transformed_expr = Box::new(transform_expr(*expr, flow)?);
+            let transformed_expr = Box::new(transform_expr(*expr, code_env)?);
 
             syn::Expr::RawAddr(syn::ExprRawAddr {
                 attrs,
@@ -575,7 +592,7 @@ fn transform_expr(expr: syn::Expr, flow: CodeFlow) -> syn::Result<syn::Expr> {
             mutability,
             expr,
         }) => {
-            let expr = Box::new(transform_expr(*expr, flow)?);
+            let expr = Box::new(transform_expr(*expr, code_env)?);
 
             syn::Expr::Reference(syn::ExprReference {
                 attrs,
@@ -591,8 +608,8 @@ fn transform_expr(expr: syn::Expr, flow: CodeFlow) -> syn::Result<syn::Expr> {
             semi_token,
             len,
         }) => {
-            let expr = Box::new(transform_expr(*expr, flow)?);
-            let len = Box::new(transform_expr(*len, flow)?);
+            let expr = Box::new(transform_expr(*expr, code_env)?);
+            let len = Box::new(transform_expr(*len, code_env)?);
 
             syn::Expr::Repeat(syn::ExprRepeat {
                 attrs,
@@ -609,7 +626,7 @@ fn transform_expr(expr: syn::Expr, flow: CodeFlow) -> syn::Result<syn::Expr> {
         }) => {
             let expr = match expr {
                 None => None,
-                Some(expr) => Some(Box::new(transform_expr(*expr, flow)?)),
+                Some(expr) => Some(Box::new(transform_expr(*expr, code_env)?)),
             };
 
             syn::Expr::Return(syn::ExprReturn {
@@ -629,7 +646,7 @@ fn transform_expr(expr: syn::Expr, flow: CodeFlow) -> syn::Result<syn::Expr> {
         }) => {
             let rest = match rest {
                 None => None,
-                Some(expr) => Some(Box::new(transform_expr(*expr, flow)?)),
+                Some(expr) => Some(Box::new(transform_expr(*expr, code_env)?)),
             };
 
             let mut transformed_fields: Punctuated<FieldValue, Token![,]> = Punctuated::new();
@@ -642,7 +659,7 @@ fn transform_expr(expr: syn::Expr, flow: CodeFlow) -> syn::Result<syn::Expr> {
                     expr,
                 } = field;
 
-                let expr = transform_expr(expr, flow)?;
+                let expr = transform_expr(expr, code_env)?;
 
                 let field = FieldValue {
                     attrs,
@@ -669,7 +686,7 @@ fn transform_expr(expr: syn::Expr, flow: CodeFlow) -> syn::Result<syn::Expr> {
             expr,
             question_token,
         }) => {
-            let expr = Box::new(transform_expr(*expr, flow)?);
+            let expr = Box::new(transform_expr(*expr, code_env)?);
 
             syn::Expr::Try(syn::ExprTry {
                 attrs,
@@ -684,7 +701,7 @@ fn transform_expr(expr: syn::Expr, flow: CodeFlow) -> syn::Result<syn::Expr> {
             block,
         }) => {
             // TODO: Does this change the flow in any way?
-            let block = transform_block(block, flow)?;
+            let block = transform_block(block, code_env)?;
 
             syn::Expr::TryBlock(syn::ExprTryBlock {
                 attrs,
@@ -701,7 +718,7 @@ fn transform_expr(expr: syn::Expr, flow: CodeFlow) -> syn::Result<syn::Expr> {
             let mut transformed_elems: Punctuated<Expr, Token![,]> = Punctuated::new();
 
             for elem in elems.into_iter() {
-                let elem = transform_expr(elem, flow)?;
+                let elem = transform_expr(elem, code_env)?;
                 transformed_elems.push(elem);
             }
 
@@ -712,7 +729,7 @@ fn transform_expr(expr: syn::Expr, flow: CodeFlow) -> syn::Result<syn::Expr> {
             })
         }
         syn::Expr::Unary(syn::ExprUnary { attrs, op, expr }) => {
-            let expr = Box::new(transform_expr(*expr, flow)?);
+            let expr = Box::new(transform_expr(*expr, code_env)?);
 
             syn::Expr::Unary(syn::ExprUnary { attrs, op, expr })
         }
@@ -721,7 +738,7 @@ fn transform_expr(expr: syn::Expr, flow: CodeFlow) -> syn::Result<syn::Expr> {
             unsafe_token,
             block,
         }) => {
-            let block = transform_block(block, flow)?;
+            let block = transform_block(block, code_env)?;
 
             syn::Expr::Unsafe(syn::ExprUnsafe {
                 attrs,
@@ -738,8 +755,8 @@ fn transform_expr(expr: syn::Expr, flow: CodeFlow) -> syn::Result<syn::Expr> {
             cond,
             body,
         }) => {
-            let cond = Box::new(transform_expr(*cond, flow)?);
-            let body = transform_block(body, flow)?;
+            let cond = Box::new(transform_expr(*cond, code_env)?);
+            let body = transform_block(body, code_env)?;
 
             syn::Expr::While(syn::ExprWhile {
                 attrs,
@@ -756,7 +773,7 @@ fn transform_expr(expr: syn::Expr, flow: CodeFlow) -> syn::Result<syn::Expr> {
         }) => {
             let expr = match expr {
                 None => None,
-                Some(expr) => Some(Box::new(transform_expr(*expr, flow)?)),
+                Some(expr) => Some(Box::new(transform_expr(*expr, code_env)?)),
             };
 
             syn::Expr::Yield(syn::ExprYield {
@@ -777,7 +794,7 @@ fn transform_expr(expr: syn::Expr, flow: CodeFlow) -> syn::Result<syn::Expr> {
     syn::Result::Ok(transformed_expr)
 }
 
-fn transform_pat(pat: syn::Pat, flow: CodeFlow) -> syn::Result<syn::Pat> {
+fn transform_pat(pat: syn::Pat, code_env: HeapMasterCodeEnv) -> syn::Result<syn::Pat> {
     let transformed_pat = match pat {
         syn::Pat::Const(syn::PatConst {
             attrs,
@@ -785,7 +802,8 @@ fn transform_pat(pat: syn::Pat, flow: CodeFlow) -> syn::Result<syn::Pat> {
             modifiers,
             block,
         }) => {
-            let block = transform_block(block, CodeFlow::Const)?;
+            let block =
+                transform_block(block, HeapMasterCodeEnv::problem_env(ProblemCodeEnv::Const))?;
 
             syn::Pat::Const(syn::PatConst {
                 attrs,
@@ -800,8 +818,8 @@ fn transform_pat(pat: syn::Pat, flow: CodeFlow) -> syn::Result<syn::Pat> {
             if_token,
             guard,
         }) => {
-            let pat = Box::new(transform_pat(*pat, flow)?);
-            let guard = Box::new(transform_expr(*guard, flow)?);
+            let pat = Box::new(transform_pat(*pat, code_env)?);
+            let guard = Box::new(transform_expr(*guard, code_env)?);
 
             syn::Pat::Guard(syn::PatGuard {
                 attrs,
@@ -819,7 +837,7 @@ fn transform_pat(pat: syn::Pat, flow: CodeFlow) -> syn::Result<syn::Pat> {
         }) => {
             let subpat = match subpat {
                 None => None,
-                Some((at, pat)) => Some((at, Box::new(transform_pat(*pat, flow)?))),
+                Some((at, pat)) => Some((at, Box::new(transform_pat(*pat, code_env)?))),
             };
             syn::Pat::Ident(syn::PatIdent {
                 attrs,
@@ -844,7 +862,7 @@ fn transform_pat(pat: syn::Pat, flow: CodeFlow) -> syn::Result<syn::Pat> {
         }) => {
             let mut transformed: Punctuated<syn::Pat, Or> = Punctuated::new();
             for case in cases.into_iter() {
-                let case = transform_pat(case, flow)?;
+                let case = transform_pat(case, code_env)?;
                 transformed.push(case);
             }
 
@@ -859,7 +877,7 @@ fn transform_pat(pat: syn::Pat, flow: CodeFlow) -> syn::Result<syn::Pat> {
             paren_token,
             pat,
         }) => {
-            let pat = Box::new(transform_pat(*pat, flow)?);
+            let pat = Box::new(transform_pat(*pat, code_env)?);
 
             syn::Pat::Paren(syn::PatParen {
                 attrs,
@@ -875,11 +893,11 @@ fn transform_pat(pat: syn::Pat, flow: CodeFlow) -> syn::Result<syn::Pat> {
             end,
         }) => {
             let start = match start {
-                Some(expr) => Some(Box::new(transform_expr(*expr, flow)?)),
+                Some(expr) => Some(Box::new(transform_expr(*expr, code_env)?)),
                 None => None,
             };
             let end = match end {
-                Some(expr) => Some(Box::new(transform_expr(*expr, flow)?)),
+                Some(expr) => Some(Box::new(transform_expr(*expr, code_env)?)),
                 None => None,
             };
 
@@ -896,7 +914,7 @@ fn transform_pat(pat: syn::Pat, flow: CodeFlow) -> syn::Result<syn::Pat> {
             mutability,
             pat,
         }) => {
-            let pat = Box::new(transform_pat(*pat, flow)?);
+            let pat = Box::new(transform_pat(*pat, code_env)?);
 
             syn::Pat::Reference(syn::PatReference {
                 attrs,
@@ -914,7 +932,7 @@ fn transform_pat(pat: syn::Pat, flow: CodeFlow) -> syn::Result<syn::Pat> {
             let mut transformed: Punctuated<Pat, Token![,]> = Punctuated::new();
 
             for pat in elems.into_iter() {
-                let pat = transform_pat(pat, flow)?;
+                let pat = transform_pat(pat, code_env)?;
                 transformed.push(pat);
             }
 
@@ -944,7 +962,7 @@ fn transform_pat(pat: syn::Pat, flow: CodeFlow) -> syn::Result<syn::Pat> {
                     attrs,
                     member,
                     colon_token,
-                    pat: Box::new(transform_pat(*pat, flow)?),
+                    pat: Box::new(transform_pat(*pat, code_env)?),
                 };
                 transformed.push(field);
             }
@@ -966,7 +984,7 @@ fn transform_pat(pat: syn::Pat, flow: CodeFlow) -> syn::Result<syn::Pat> {
             let mut transformed: Punctuated<Pat, Token![,]> = Punctuated::new();
 
             for elem in elems.into_iter() {
-                let elem = transform_pat(elem, flow)?;
+                let elem = transform_pat(elem, code_env)?;
                 transformed.push(elem);
             }
 
@@ -986,7 +1004,7 @@ fn transform_pat(pat: syn::Pat, flow: CodeFlow) -> syn::Result<syn::Pat> {
             let mut transformed: Punctuated<Pat, Token![,]> = Punctuated::new();
 
             for elem in elems.into_iter() {
-                let elem = transform_pat(elem, flow)?;
+                let elem = transform_pat(elem, code_env)?;
                 transformed.push(elem);
             }
 
@@ -1004,7 +1022,7 @@ fn transform_pat(pat: syn::Pat, flow: CodeFlow) -> syn::Result<syn::Pat> {
             colon_token,
             ty,
         }) => {
-            let pat = Box::new(transform_pat(*pat, flow)?);
+            let pat = Box::new(transform_pat(*pat, code_env)?);
 
             syn::Pat::Type(syn::PatType {
                 attrs,
@@ -1033,9 +1051,36 @@ pub fn heapify(_attr: proc_macro::TokenStream, item: proc_macro::TokenStream) ->
     output_tokenstream
 }
 
+/// Generates an error message for when heap_call! is used in an
+/// incompatible environment
+fn heap_call_macro_error(span: proc_macro2::Span, problem_env: ProblemCodeEnv) -> syn::Error {
+    let err_msg: &str = match problem_env {
+        ProblemCodeEnv::Closure => {
+            "Unfortuntately you cannot use heap_call!() inside of a closure. \
+			Calling a closure implictly adds a call onto the stack, just like a normal function. \
+			Therefore, we cannot transform the closure into something that is stack safe. \
+			If you are calling this inside an iterator -- map() for example -- we recommend refactoring this \
+			portion of the logic into a for loop, which is stack safe. "
+        }
+        ProblemCodeEnv::Const => {
+            "heap_call!() does not work inside compile-time constant expression. \
+			We take advantage of Rust's async and future system to ensure stack safety. \
+			As futures cannot be polled in a const environment, heap_call!() cannot be used here."
+        }
+    };
+
+    syn::Error::new(span, err_msg)
+}
+
 /// Transforms a stmt_macro into the appropriate call
-fn transform_stmt_macro(stmt_macro: syn::StmtMacro) -> syn::Result<syn::Stmt> {
+fn transform_stmt_macro(
+    stmt_macro: syn::StmtMacro,
+    code_env: HeapMasterCodeEnv,
+) -> syn::Result<syn::Stmt> {
     let transformed_stmt_macro = if is_heap_call_macro(&stmt_macro.mac) {
+        if let Some(problem_env) = code_env.get_env() {
+            return syn::Result::Err(heap_call_macro_error(stmt_macro.span(), problem_env));
+        }
         let stmt: Stmt = parse_quote! {println!("heap_call()")};
         stmt
     } else {
@@ -1045,8 +1090,14 @@ fn transform_stmt_macro(stmt_macro: syn::StmtMacro) -> syn::Result<syn::Stmt> {
     syn::Result::Ok(transformed_stmt_macro)
 }
 
-fn transform_expr_macro(expr_macro: syn::ExprMacro) -> syn::Result<syn::Expr> {
+fn transform_expr_macro(
+    expr_macro: syn::ExprMacro,
+    code_env: HeapMasterCodeEnv,
+) -> syn::Result<syn::Expr> {
     let transformed_expr_macro = if is_heap_call_macro(&expr_macro.mac) {
+        if let Some(problem_env) = code_env.get_env() {
+            return syn::Result::Err(heap_call_macro_error(expr_macro.span(), problem_env));
+        }
         let expr: syn::Expr = syn::parse2(expr_macro.mac.tokens).unwrap();
         expr
     } else {
@@ -1056,14 +1107,14 @@ fn transform_expr_macro(expr_macro: syn::ExprMacro) -> syn::Result<syn::Expr> {
     syn::Result::Ok(transformed_expr_macro)
 }
 
-/// Given a [``Macro``] object, determines whether the macro is a "heap_call" invocation
+/// Given a [``Macro``] object, determines whether the macro is a "heap_call!" invocation
 fn is_heap_call_macro(mac: &syn::Macro) -> bool {
     let syn::Macro { path, .. } = mac;
     let last = path.segments.last();
 
-    let Some(seg) = last else { return false };
+    let Some(last_seg) = last else { return false };
 
-    if seg.ident == "heap_call" {
+    if last_seg.ident == "heap_call" {
         return true;
     }
 
