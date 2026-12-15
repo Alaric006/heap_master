@@ -11,7 +11,10 @@ use syn::{
 };
 
 // A parsed function, for now a syn ItemFn or ImplItemFn
-struct Parsed(ItemFn);
+struct Parsed {
+    func: syn::ItemFn,
+    is_item_fn: bool,
+}
 
 /// Keeps track of encapsulating environment that are invalid to specify a heap_call within
 #[derive(Copy, Clone)]
@@ -51,18 +54,24 @@ impl Parse for Parsed {
     fn parse(input: syn::parse::ParseStream) -> syn::Result<Self> {
         let f: Result<ItemFn, _> = input.parse();
         if let Ok(item_fn) = f {
-            return Result::Ok(Parsed(item_fn));
+            return Result::Ok(Parsed {
+                func: item_fn,
+                is_item_fn: true,
+            });
         };
 
         let f: Result<ImplItemFn, _> = input.parse();
         if let Ok(impl_fn) = f {
-            return Result::Ok(Parsed(ItemFn {
-                attrs: impl_fn.attrs,
-                vis: impl_fn.vis,
-                modifiers: impl_fn.modifiers,
-                sig: impl_fn.sig,
-                block: Box::new(impl_fn.block),
-            }));
+            return Result::Ok(Parsed {
+                func: ItemFn {
+                    attrs: impl_fn.attrs,
+                    vis: impl_fn.vis,
+                    modifiers: impl_fn.modifiers,
+                    sig: impl_fn.sig,
+                    block: Box::new(impl_fn.block),
+                },
+                is_item_fn: false, // TODO: Fix this at some point!
+            });
         };
 
         let error: syn::Error =
@@ -71,18 +80,96 @@ impl Parse for Parsed {
     }
 }
 
+fn forward_params(
+    sig: &syn::Signature,
+) -> (
+    Punctuated<syn::FnArg, Token![,]>,
+    Vec<proc_macro2::TokenStream>,
+) {
+    let mut wrapper_inputs: Punctuated<syn::FnArg, Token![,]> = Punctuated::new();
+    let mut forwarded: Vec<proc_macro2::TokenStream> = vec![];
+
+    for (i, arg) in sig.inputs.iter().enumerate() {
+        match arg {
+            syn::FnArg::Receiver(receiver) => {
+                wrapper_inputs.push(syn::FnArg::Receiver(receiver.clone()));
+                forwarded.push(quote! { self });
+            }
+            syn::FnArg::Typed(pat_type) => {
+                let ident = match &*pat_type.pat {
+                    Pat::Ident(p) if p.by_ref.is_none() && p.subpat.is_none() => p.ident.clone(),
+                    _ => syn::Ident::new(&format!("__heap_arg_{}", i), Span::call_site()),
+                };
+                let mut pat_type = pat_type.clone();
+                pat_type.pat = parse_quote!(#ident);
+                wrapper_inputs.push(syn::FnArg::Typed(pat_type));
+                forwarded.push(quote! { #ident });
+            }
+        }
+    }
+
+    (wrapper_inputs, forwarded)
+}
+
+fn generate_async_heap_fn_ident(base_iden: &syn::Ident) -> syn::Ident {
+    let base_iden_str: String = base_iden.to_string();
+    let async_heap_fn_iden: String = format!("{}_async_heap", base_iden_str);
+    syn::Ident::new(&async_heap_fn_iden, Span::call_site()) // TODO: Fix span
+}
+
+const SPAWNER_IDENT: &str = "__heap_spawner";
+const SPAWNER_LIFETIME: &str = "'__heap";
+
 impl Parsed {
+    /// Emits the transformed async function and the synchronous wrapper that drives it.
     fn transform(self) -> syn::Result<proc_macro2::TokenStream> {
+        let sig = &self.func.sig;
+        if let Some(constness) = &sig.constness {
+            return syn::Result::Err(syn::Error::new(
+                constness.span(),
+                "heapify cannot be applied to a `const fn`: futures cannot be polled in a const context.",
+            ));
+        }
+        if let Some(asyncness) = &sig.asyncness {
+            return syn::Result::Err(syn::Error::new(
+                asyncness.span(),
+                "heapify does not yet support transforming async functions. This is a feature we are looking to add in the future.
+	             Please let us know if this is something important to you so we can prioritize its implementation!",
+            ));
+        }
+
+        let wrapper = self.sync_wrapper();
+        let async_fn = self.async_heap_fn()?;
+
+        syn::Result::Ok(quote! {
+            #async_fn
+            #wrapper
+        })
+    }
+
+    fn async_heap_fn(self) -> syn::Result<proc_macro2::TokenStream> {
         let syn::ItemFn {
             attrs,
             vis,
             modifiers,
-            sig,
+            mut sig,
             block,
-        } = self.0;
+        } = self.func;
         let code_env = HeapMasterCodeEnv::infer(&sig);
 
         let block = Box::new(transform_block(*block, code_env)?);
+
+        sig.ident = generate_async_heap_fn_ident(&sig.ident);
+        sig.asyncness = Some(Token![async](Span::call_site()));
+        sig.abi = None;
+
+        let spawner_ident = syn::Ident::new(SPAWNER_IDENT, Span::call_site());
+        let spawner_lifetime = syn::Lifetime::new(SPAWNER_LIFETIME, Span::call_site());
+        sig.generics
+            .params
+            .insert(0, parse_quote! { #spawner_lifetime });
+        sig.inputs
+            .push(parse_quote! { #spawner_ident: ::heap_master::Spawner<#spawner_lifetime> });
 
         let transformed_func = syn::ItemFn {
             attrs,
@@ -92,7 +179,45 @@ impl Parsed {
             block,
         };
 
-        syn::Result::Ok(quote! {#transformed_func})
+        syn::Result::Ok(quote! {
+            #[doc(hidden)]
+            #transformed_func
+        })
+    }
+
+    fn sync_wrapper(&self) -> proc_macro2::TokenStream {
+        let syn::ItemFn {
+            attrs,
+            vis,
+            modifiers,
+            sig,
+            ..
+        } = &self.func;
+        let defaultness = &modifiers.defaultness;
+
+        let (wrapper_args, forwarded) = forward_params(sig);
+        let mut wrapper_sig = sig.clone();
+        wrapper_sig.inputs = wrapper_args;
+        let async_heap_fn_iden = generate_async_heap_fn_ident(&sig.ident);
+
+        let spawner_ident = syn::Ident::new(SPAWNER_IDENT, Span::call_site());
+
+        let call = if sig.receiver().is_some() || !self.is_item_fn {
+            quote! { Self::#async_heap_fn_iden(
+                #(#forwarded,)* #spawner_ident)
+            }
+        } else {
+            quote!(#async_heap_fn_iden(#(#forwarded,)* #spawner_ident))
+        };
+
+        quote! {
+            #(#attrs)*
+            #vis #defaultness #wrapper_sig {
+                let mut __heap_executor = ::heap_master::Executor::new();
+                let #spawner_ident = __heap_executor.spawner();
+                __heap_executor.execute(#call)
+            }
+        }
     }
 }
 
@@ -1093,13 +1218,13 @@ fn heap_call_macro_error(span: proc_macro2::Span, problem_env: ProblemCodeEnv) -
     let err_msg: &str = match problem_env {
         ProblemCodeEnv::Closure => {
             "Unfortuntately you cannot use heap_call!() inside of a closure. \
-			Calling a closure implictly adds a call onto the stack, just like a normal function. \
+			Calling a closure implicitly adds a call onto the stack, just like a normal function. \
 			Therefore, we cannot transform the closure into something that is stack safe. \
 			If you are calling this inside an iterator -- map() for example -- we recommend refactoring this \
 			portion of the logic into a for loop, which is stack safe. "
         }
         ProblemCodeEnv::Const => {
-            "heap_call!() does not work inside compile-time constant expression. \
+            "heap_call!() does not work inside a compile-time constant expression. \
 			We take advantage of Rust's async and future system to ensure stack safety. \
 			As futures cannot be polled in a const environment, heap_call!() cannot be used here."
         }

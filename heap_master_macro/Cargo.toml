@@ -9,3 +9,6 @@ proc-macro = true
 syn = {version = "3.0", features = ["full"]}
 quote = "1"
 proc-macro2 = "1"
+
+[dev-dependencies]
+heap_master = { path = "../heap_master" }
