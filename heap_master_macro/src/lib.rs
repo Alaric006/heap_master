@@ -1,3 +1,5 @@
+mod lifetime;
+use lifetime::qualify_elided_lifetimes;
 use proc_macro::TokenStream;
 use proc_macro2::Span;
 use quote::{quote, quote_spanned};
@@ -148,6 +150,10 @@ impl Parsed {
         sig.abi = None;
 
         let spawner_ident = syn::Ident::new(SPAWNER_IDENT, Span::call_site());
+
+        // Adding __heap_spawner as a parameter can mess up lifetime elision inference
+        qualify_elided_lifetimes(&mut sig);
+
         let spawner_lifetime = syn::Lifetime::new(SPAWNER_LIFETIME, Span::call_site());
         sig.generics
             .params
@@ -225,6 +231,8 @@ impl Parsed {
     }
 }
 
+/// Makes a recursive function stack safe by rewriting its `heap_call!()` invocations.
+/// If you receive lifetime errors, explicitly annotate infered lifetimes for each parameter, i.e `Foo<'_>` instead of `Foo`
 #[proc_macro_attribute]
 pub fn heapify(_attr: proc_macro::TokenStream, item: proc_macro::TokenStream) -> TokenStream {
     let input = parse_macro_input!(item as Parsed);
@@ -1252,8 +1260,24 @@ fn heap_call_macro_error(span: proc_macro2::Span, problem_env: ProblemCodeEnv) -
     syn::Error::new(span, err_msg)
 }
 
+fn heap_call_nested_macro_error(span: proc_macro2::Span) -> syn::Error {
+    syn::Error::new(
+        span,
+        "Nesting heap_call! inside another macro is not supported. \
+         Please bind the result to a local variable first. i.e:
+	     `let x = heap_call!(foo());
+	     let my_arr = vec![x];`
+		 NOT
+		`let my_arr = vec![heap_call!(foo())];`",
+    )
+}
+
 /// Rewrites the call inside `heap_call!(..)` into `spawner.heapify(<name>_async_heap(.., spawner.clone())).await`
-fn transform_heap_call_tokens(tokens: proc_macro2::TokenStream) -> syn::Result<syn::Expr> {
+fn transform_heap_call(
+    tokens: proc_macro2::TokenStream,
+    attrs: Vec<syn::Attribute>,
+    code_env: HeapMasterCodeEnv,
+) -> syn::Result<syn::Expr> {
     let expr: syn::Expr = syn::parse2(tokens)?;
     let spawner = syn::Ident::new(SPAWNER_IDENT, Span::call_site());
 
@@ -1272,15 +1296,31 @@ fn transform_heap_call_tokens(tokens: proc_macro2::TokenStream) -> syn::Result<s
                 return syn::Result::Err(syn::Error::new(path_span, "Empty path in heap_call!()"));
             };
             last.ident = generate_async_heap_fn_ident(&last.ident);
-            call.args.push(parse_quote!(#spawner.clone()));
 
-            syn::Result::Ok(parse_quote!(#spawner.heapify(#call).await))
+            let mut transformed_args: Punctuated<Expr, Token![,]> = Punctuated::new();
+            for arg in call.args.into_iter() {
+                let expr = transform_expr(arg, code_env)?;
+                transformed_args.push(expr);
+            }
+            transformed_args.push(parse_quote!(#spawner.clone()));
+            call.args = transformed_args;
+
+            syn::Result::Ok(parse_quote!(#(#attrs)* #spawner.heapify(#call).await))
         }
         syn::Expr::MethodCall(mut method_call) => {
             method_call.method = generate_async_heap_fn_ident(&method_call.method);
-            method_call.args.push(parse_quote!(#spawner.clone()));
 
-            syn::Result::Ok(parse_quote!(#spawner.heapify(#method_call).await))
+            method_call.receiver = Box::new(transform_expr(*method_call.receiver, code_env)?);
+
+            let mut transformed_args: Punctuated<Expr, Token![,]> = Punctuated::new();
+            for arg in method_call.args {
+                let expr = transform_expr(arg, code_env)?;
+                transformed_args.push(expr);
+            }
+            transformed_args.push(parse_quote!(#spawner.clone()));
+            method_call.args = transformed_args;
+
+            syn::Result::Ok(parse_quote!(#(#attrs)* #spawner.heapify(#method_call).await))
         }
         other => syn::Result::Err(syn::Error::new(
             other.span(),
@@ -1298,9 +1338,12 @@ fn transform_stmt_macro(
         if let Some(problem_env) = code_env.get_env() {
             return syn::Result::Err(heap_call_macro_error(stmt_macro.span(), problem_env));
         }
-        let expr = transform_heap_call_tokens(stmt_macro.mac.tokens)?;
+        let expr = transform_heap_call(stmt_macro.mac.tokens, stmt_macro.attrs, code_env)?;
         syn::Stmt::Expr(expr, stmt_macro.semi_token)
     } else {
+        if contains_heap_call_invocation(&stmt_macro.mac.tokens) {
+            return syn::Result::Err(heap_call_nested_macro_error(stmt_macro.span()));
+        }
         syn::Stmt::Macro(stmt_macro)
     };
 
@@ -1315,8 +1358,11 @@ fn transform_expr_macro(
         if let Some(problem_env) = code_env.get_env() {
             return syn::Result::Err(heap_call_macro_error(expr_macro.span(), problem_env));
         }
-        transform_heap_call_tokens(expr_macro.mac.tokens)?
+        transform_heap_call(expr_macro.mac.tokens, expr_macro.attrs, code_env)?
     } else {
+        if contains_heap_call_invocation(&expr_macro.mac.tokens) {
+            return syn::Result::Err(heap_call_nested_macro_error(expr_macro.span()));
+        }
         syn::Expr::Macro(expr_macro)
     };
 
@@ -1335,4 +1381,15 @@ fn is_heap_call_macro(mac: &syn::Macro) -> bool {
     }
 
     false
+}
+
+fn contains_heap_call_invocation(tokens: &proc_macro2::TokenStream) -> bool {
+    tokens
+        .clone()
+        .into_iter()
+        .any(|token_tree| match token_tree {
+            proc_macro2::TokenTree::Ident(id) => id == "heap_call",
+            proc_macro2::TokenTree::Group(g) => contains_heap_call_invocation(&g.stream()),
+            _ => false,
+        })
 }
