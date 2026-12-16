@@ -1,6 +1,6 @@
 use proc_macro::TokenStream;
 use proc_macro2::Span;
-use quote::quote;
+use quote::{quote, quote_spanned};
 use syn::{
     Arm, Expr, FieldPat, FieldValue, ImplItemFn, ItemFn, Pat, Stmt, Token,
     parse::Parse,
@@ -13,7 +13,7 @@ use syn::{
 // A parsed function, for now a syn ItemFn or ImplItemFn
 struct Parsed {
     func: syn::ItemFn,
-    is_item_fn: bool,
+    is_impl_item_fn: bool,
 }
 
 /// Keeps track of encapsulating environment that are invalid to specify a heap_call within
@@ -50,13 +50,12 @@ impl HeapMasterCodeEnv {
 }
 
 impl Parse for Parsed {
-    // TODO: Make sure that const functions are not allowed
     fn parse(input: syn::parse::ParseStream) -> syn::Result<Self> {
         let f: Result<ItemFn, _> = input.parse();
         if let Ok(item_fn) = f {
             return Result::Ok(Parsed {
                 func: item_fn,
-                is_item_fn: true,
+                is_impl_item_fn: false,
             });
         };
 
@@ -70,12 +69,11 @@ impl Parse for Parsed {
                     sig: impl_fn.sig,
                     block: Box::new(impl_fn.block),
                 },
-                is_item_fn: false, // TODO: Fix this at some point!
+                is_impl_item_fn: true,
             });
         };
 
-        let error: syn::Error =
-            syn::Error::new(Span::call_site(), "Macro does not work on this item");
+        let error: syn::Error = syn::Error::new(input.span(), "Macro does not work on this item");
         syn::Result::Err(error)
     }
 }
@@ -114,7 +112,7 @@ fn forward_params(
 fn generate_async_heap_fn_ident(base_iden: &syn::Ident) -> syn::Ident {
     let base_iden_str: String = base_iden.to_string();
     let async_heap_fn_iden: String = format!("{}_async_heap", base_iden_str);
-    syn::Ident::new(&async_heap_fn_iden, Span::call_site()) // TODO: Fix span
+    syn::Ident::new(&async_heap_fn_iden, base_iden.span())
 }
 
 const SPAWNER_IDENT: &str = "__heap_spawner";
@@ -123,23 +121,9 @@ const SPAWNER_LIFETIME: &str = "'__heap";
 impl Parsed {
     /// Emits the transformed async function and the synchronous wrapper that drives it.
     fn transform(self) -> syn::Result<proc_macro2::TokenStream> {
-        let sig = &self.func.sig;
-        if let Some(constness) = &sig.constness {
-            return syn::Result::Err(syn::Error::new(
-                constness.span(),
-                "heapify cannot be applied to a `const fn`: futures cannot be polled in a const context.",
-            ));
-        }
-        if let Some(asyncness) = &sig.asyncness {
-            return syn::Result::Err(syn::Error::new(
-                asyncness.span(),
-                "heapify does not yet support transforming async functions. This is a feature we are looking to add in the future.
-	             Please let us know if this is something important to you so we can prioritize its implementation!",
-            ));
-        }
-
-        let wrapper = self.sync_wrapper();
-        let async_fn = self.async_heap_fn()?;
+        let parsed = self.validate()?;
+        let wrapper = parsed.sync_wrapper();
+        let async_fn = parsed.async_heap_fn()?;
 
         syn::Result::Ok(quote! {
             #async_fn
@@ -202,7 +186,7 @@ impl Parsed {
 
         let spawner_ident = syn::Ident::new(SPAWNER_IDENT, Span::call_site());
 
-        let call = if sig.receiver().is_some() || !self.is_item_fn {
+        let call = if sig.receiver().is_some() || self.is_impl_item_fn {
             quote! { Self::#async_heap_fn_iden(
                 #(#forwarded,)* #spawner_ident)
             }
@@ -219,6 +203,38 @@ impl Parsed {
             }
         }
     }
+
+    fn validate(self) -> syn::Result<Self> {
+        let constness = self.func.sig.constness;
+        if let Some(constness) = constness {
+            return syn::Result::Err(syn::Error::new(
+                constness.span(),
+                "heapify cannot be applied to a `const fn`: futures cannot be polled in a const context.",
+            ));
+        }
+        let asyncness = self.func.sig.asyncness;
+        if let Some(asyncness) = asyncness {
+            return syn::Result::Err(syn::Error::new(
+                asyncness.span(),
+                "heapify does not yet support transforming async functions. This is a feature we are looking to add in the future.
+	             Please let us know if this is something important to you so we can prioritize its implementation!",
+            ));
+        }
+
+        syn::Result::Ok(self)
+    }
+}
+
+#[proc_macro_attribute]
+pub fn heapify(_attr: proc_macro::TokenStream, item: proc_macro::TokenStream) -> TokenStream {
+    let input = parse_macro_input!(item as Parsed);
+
+    let output = input.transform();
+
+    let output_tokenstream: TokenStream =
+        output.unwrap_or_else(syn::Error::into_compile_error).into();
+
+    output_tokenstream
 }
 
 fn transform_block(mut block: syn::Block, code_env: HeapMasterCodeEnv) -> syn::Result<syn::Block> {
@@ -235,8 +251,7 @@ fn transform_block(mut block: syn::Block, code_env: HeapMasterCodeEnv) -> syn::R
 fn transform_stmt(stmt: Stmt, code_env: HeapMasterCodeEnv) -> syn::Result<Stmt> {
     match stmt {
         Stmt::Local(local) => syn::Result::Ok(Stmt::Local(transform_local(local, code_env)?)),
-        // TODO: For now pass through modules. Is there ever a case where we might need to parse the entire module?
-        stmt_item @ Stmt::Item(_) => syn::Result::Ok(stmt_item),
+        stmt_item @ Stmt::Item(_) => syn::Result::Ok(stmt_item), // Nothing inside item to recurse
         Stmt::Expr(expr, semi) => {
             syn::Result::Ok(Stmt::Expr(transform_expr(expr, code_env)?, semi))
         }
@@ -861,7 +876,6 @@ fn transform_expr(expr: syn::Expr, code_env: HeapMasterCodeEnv) -> syn::Result<s
             modifiers,
             block,
         }) => {
-            // TODO: Does this change the flow in any way?
             let block = transform_block(block, code_env)?;
 
             syn::Expr::TryBlock(syn::ExprTryBlock {
@@ -907,8 +921,23 @@ fn transform_expr(expr: syn::Expr, code_env: HeapMasterCodeEnv) -> syn::Result<s
                 block,
             })
         }
-        // TODO: Verify that passing through the token stream is the right call?
-        token_stream_expr @ syn::Expr::Verbatim(_) => token_stream_expr,
+        syn::Expr::Verbatim(tokens) => {
+            let span = tokens.span();
+            let warning = quote_spanned! { span =>
+                {
+                    #[deprecated(
+                        note="heap_master could not parse this block, \
+                        any heap_call!() invocations within this block will be left unexpanded."
+                    )]
+                    #[allow(dead_code)]
+                    const HEAP_MASTER_UNPARSED: () = ();
+                    let _ = HEAP_MASTER_UNPARSED;
+                    #tokens
+                }
+            };
+            let warned_expr: syn::Expr = syn::parse2(warning)?;
+            warned_expr
+        }
         syn::Expr::While(syn::ExprWhile {
             attrs,
             label,
@@ -1009,12 +1038,14 @@ fn transform_pat(pat: syn::Pat, code_env: HeapMasterCodeEnv) -> syn::Result<syn:
             })
         }
         pat_lit @ syn::Pat::Lit(_) => pat_lit,
-        pat_macro @ syn::Pat::Macro(_) => {
-            // TODO: Research this more
-            return syn::Result::Err(syn::Error::new(
-                pat_macro.span(),
-                "We do not support macro patterns at the moment.",
-            ));
+        syn::Pat::Macro(pat_macro) => {
+            if is_heap_call_macro(&pat_macro.mac) {
+                return syn::Result::Err(syn::Error::new(
+                    pat_macro.span(),
+                    "heap_call!() cannot be used in a pattern binding position.",
+                ));
+            }
+            syn::Pat::Macro(pat_macro)
         }
         syn::Pat::Or(syn::PatOr {
             attrs,
@@ -1200,18 +1231,6 @@ fn transform_pat(pat: syn::Pat, code_env: HeapMasterCodeEnv) -> syn::Result<syn:
     syn::Result::Ok(transformed_pat)
 }
 
-#[proc_macro_attribute]
-pub fn heapify(_attr: proc_macro::TokenStream, item: proc_macro::TokenStream) -> TokenStream {
-    let input = parse_macro_input!(item as Parsed);
-
-    let output = input.transform();
-
-    let output_tokenstream: TokenStream =
-        output.unwrap_or_else(syn::Error::into_compile_error).into();
-
-    output_tokenstream
-}
-
 /// Generates an error message for when heap_call! is used in an
 /// incompatible environment
 fn heap_call_macro_error(span: proc_macro2::Span, problem_env: ProblemCodeEnv) -> syn::Error {
@@ -1233,17 +1252,54 @@ fn heap_call_macro_error(span: proc_macro2::Span, problem_env: ProblemCodeEnv) -
     syn::Error::new(span, err_msg)
 }
 
+/// Rewrites the call inside `heap_call!(..)` into `spawner.heapify(<name>_async_heap(.., spawner.clone())).await`
+fn transform_heap_call_tokens(tokens: proc_macro2::TokenStream) -> syn::Result<syn::Expr> {
+    let expr: syn::Expr = syn::parse2(tokens)?;
+    let spawner = syn::Ident::new(SPAWNER_IDENT, Span::call_site());
+
+    match expr {
+        syn::Expr::Call(mut call) => {
+            let call_span = call.span();
+            let syn::Expr::Path(expr_path) = &mut *call.func else {
+                return syn::Result::Err(syn::Error::new(
+                    call_span,
+                    "heap_master can only transform calls made through a path (e.g. foo(1) or Self::foo(1)). \
+                     Calls through a variable are not supported (e.g. let x = foo; x(1);)",
+                ));
+            };
+            let path_span = expr_path.span();
+            let Some(last) = expr_path.path.segments.last_mut() else {
+                return syn::Result::Err(syn::Error::new(path_span, "Empty path in heap_call!()"));
+            };
+            last.ident = generate_async_heap_fn_ident(&last.ident);
+            call.args.push(parse_quote!(#spawner.clone()));
+
+            syn::Result::Ok(parse_quote!(#spawner.heapify(#call).await))
+        }
+        syn::Expr::MethodCall(mut method_call) => {
+            method_call.method = generate_async_heap_fn_ident(&method_call.method);
+            method_call.args.push(parse_quote!(#spawner.clone()));
+
+            syn::Result::Ok(parse_quote!(#spawner.heapify(#method_call).await))
+        }
+        other => syn::Result::Err(syn::Error::new(
+            other.span(),
+            "Code inside heap_call!() must be a function (e.g. foo()) or method (e.g. x.foo()) call.",
+        )),
+    }
+}
+
 /// Transforms a stmt_macro into the appropriate call
 fn transform_stmt_macro(
     stmt_macro: syn::StmtMacro,
     code_env: HeapMasterCodeEnv,
 ) -> syn::Result<syn::Stmt> {
-    let transformed_stmt_macro = if is_heap_call_macro(&stmt_macro.mac) {
+    let transformed_stmt_macro: syn::Stmt = if is_heap_call_macro(&stmt_macro.mac) {
         if let Some(problem_env) = code_env.get_env() {
             return syn::Result::Err(heap_call_macro_error(stmt_macro.span(), problem_env));
         }
-        let stmt: Stmt = parse_quote! {println!("heap_call()");};
-        stmt
+        let expr = transform_heap_call_tokens(stmt_macro.mac.tokens)?;
+        syn::Stmt::Expr(expr, stmt_macro.semi_token)
     } else {
         syn::Stmt::Macro(stmt_macro)
     };
@@ -1259,8 +1315,7 @@ fn transform_expr_macro(
         if let Some(problem_env) = code_env.get_env() {
             return syn::Result::Err(heap_call_macro_error(expr_macro.span(), problem_env));
         }
-        let expr: syn::Expr = syn::parse2(expr_macro.mac.tokens).unwrap();
-        expr
+        transform_heap_call_tokens(expr_macro.mac.tokens)?
     } else {
         syn::Expr::Macro(expr_macro)
     };
