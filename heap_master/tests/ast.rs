@@ -1,7 +1,7 @@
 use heap_master::{Executor, Spawner};
 
 #[derive(Debug)]
-struct TypeError(&'static str);
+struct TypeError();
 
 #[derive(PartialEq, Clone, Debug)]
 enum Type {
@@ -26,7 +26,7 @@ impl BinaryOp {
         if left_ty == right_ty {
             Result::Ok(left_ty)
         } else {
-            Result::Err(TypeError("Types do not match"))
+            Result::Err(TypeError())
         }
     }
 
@@ -40,7 +40,7 @@ impl BinaryOp {
         if left_ty == right_ty {
             Result::Ok(left_ty)
         } else {
-            Result::Err(TypeError("Types do not match"))
+            Result::Err(TypeError())
         }
     }
 }
@@ -113,8 +113,11 @@ pub fn test_ast() {
 
 #[test]
 pub fn test_ast_2() {
-	let expr = Expr::BinaryOp(BinaryOp { lhs:  Box::new(Expr::Literal(Type::Int) ), rhs: (Box::new(Expr::Literal(Type::Float) )) } );
+    let expr = Expr::BinaryOp(BinaryOp {
+        lhs: Box::new(Expr::Literal(Type::Int)),
+        rhs: (Box::new(Expr::Literal(Type::Float))),
+    });
 
-	assert!(matches!(expr.typecheck_recursive(), Result::Err(_)));
-	assert!(matches!(expr.typecheck_safe(), Result::Err(_)));
+    assert!(matches!(expr.typecheck_recursive(), Result::Err(_)));
+    assert!(matches!(expr.typecheck_safe(), Result::Err(_)));
 }

@@ -59,6 +59,9 @@
 //! 1. Add a ``Spawner<'_>`` parameter to every complicit function.
 //! 1.  Wrap each recursive (or mutually recursive) call with ``spawner.heapify(recursive_func(.., spawner.clone())).await``
 
+#[cfg(feature = "macros")]
+pub use heap_master_macro::heapify;
+
 use std::cell::RefCell;
 use std::future::Future;
 use std::ops::DerefMut;

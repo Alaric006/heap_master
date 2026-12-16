@@ -2,9 +2,16 @@
 name = "heap_master_macro"
 version = "0.1.0"
 edition = "2024"
+authors = ["Alaric Jenkins <alaricjenkins@outlook.com>"]
+description = "Macro helpers for heap_master crate"
+readme = "../README.md"
+repository="https://github.com/Alaric006/heap_master"
+license="Apache-2.0"
+keywords = ["stack-safe", "heap", "recursive", "function", "macro"]
 
 [lib]
 proc-macro = true
+
 [dependencies]
 syn = {version = "3.0", features = ["full", "visit-mut"]}
 quote = "1"
@@ -12,3 +19,4 @@ proc-macro2 = "1"
 
 [dev-dependencies]
 heap_master = { path = "../heap_master" }
+

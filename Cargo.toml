@@ -1,0 +1,3 @@
+[workspace]
+members = ["heap_master", "heap_master_macro"]
+resolver = "3"
