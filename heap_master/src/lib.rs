@@ -5,7 +5,6 @@
 //! Most asynchronous libraries take advantage of this feature to pause the current segment and execute other code during I/O intensive operations.
 //! Instead, this library uses ``async`` to break down large function call trees into segments that may safely be executed without fear of blowing up the stack.
 //! # Practical Usage
-//! The previous sectoin provided helpful context to understand how to best use this library, but was predominantly abstract. Let's walk through an example to get a feel for the library!
 //!
 //! ### Recursive Counting
 //!
@@ -19,8 +18,8 @@
 //! }
 //! assert_eq!(count(500), 500);
 //! ```
-//! While transparently an asinine example, pretend for an instant that ``count()`` was a critical function.
-//! Unfortunately, given a large enough number, the chain of recursive calls to ``count()`` would overflow the stack! How do we prevent this?
+//! Pretend for an instant that ``count()`` was a critical function.
+//! Unfortunately, given a large enough input, the chain of recursive calls to ``count()`` would overflow the stack! How do we prevent this?
 //!
 //! ### Stack Safe Counting
 //!
@@ -30,7 +29,7 @@
 //!    if n == 0 {
 //!        return 0;
 //!    };
-//!    1 + spawner.heapify(count_async(n - 1, spawner.clone())).await
+//!    1 + unsafe { spawner.heapify(count_async(n - 1, spawner.clone())).await }
 //! }
 //!
 //! fn count_iter(n: i32) -> i32 {
@@ -51,14 +50,37 @@
 //! - count_async(..) immediately returns a future that promises to execute the entirety of count(n).
 //! - ``executor.run_task(root)`` calls the runtime to execute the given future.
 //! # Transforming methods to Stack Safety
-//! This example above demonstrates the transformation to stack safe code.
-//! In the future we would like to automate this process through a macro.
-//! However, for the time being, the following procedure will get you all the way to stack safety:
-//! 1. Identify the function(s) that take part in the stack overflow chain.
-//! 1. Identify the root (initiating) function call of the chain.
-//! 1. Add a ``Spawner<'_>`` parameter to every complicit function.
-//! 1.  Wrap each recursive (or mutually recursive) call with ``spawner.heapify(recursive_func(.., spawner.clone())).await``
-
+//! Making a function stack safe follows a simple set of steps that is repeatable across every function.
+//! 1. Make the function async.
+//! 1. Add ``spawner: Spawner<'_>`` as a parameter.
+//! 1. Wrap every recursive call in `` spawner.heapify(..).await``, making sure to pass ``spawner.clone()`` as an argument.
+//! 1. Create the synchronous wrapper function following the template above.
+//!
+//! Because these steps are so consistent, we have created a macro (not yet stable) to automate the process!
+//! Add the ``#[heapify]`` attribute macro to your recursive function and wrap each recursive call with ``heap_call!(..)``.
+//! ```rust
+//! # #[cfg(feature = "macros")]
+//! # mod example {
+//! use heap_master::heapify;
+//! #[heapify]
+//! fn count(n: i32) -> i32 {
+//!     if n == 0 {
+//!         return 0;
+//!     }
+//!     1 + heap_call!(count(n - 1))
+//! }
+//! # }
+//! ```
+//!
+//! # Limitations
+// The heap_master process to making stack-safe recursive functions is flexible and works in the vast majority of cases. Notably, heap_master works on methods and mutual recursion (f calls g calls f). That being said, there are some fundamental limitations to the approach.
+//! ## Closures
+//! Closures are the biggest pain-point when using heap_master, as they appear quite frequently in idiomatic Rust.
+//! Because the vast majority of functions are non-async, and spawner.heapify() requires an async environment, we cannot support calls inside of closures.
+//! To be clear, this is only an issue if you would like to use ``spawner.heapify`` or ``heap_call!`` inside of a closure. Functions that use closures and ``heap_call!`` or ``spawner.heapify`` (but not inside the closures) are completly fine.
+//!
+//! ## Const functions
+//! Rust does not currently support polling futures while evaluating compile-time constants, so we cannot support const functions.
 #[cfg(feature = "macros")]
 pub use heap_master_macro::heapify;
 
@@ -126,7 +148,7 @@ impl<'a> Executor<'a> {
     /// async fn safe_factorial(n: u32, spawner: Spawner<'_>) -> u32 {
     ///     match n {
     ///         0 | 1 => 1,
-    ///         _ => n * spawner.heapify(safe_factorial(n - 1, spawner.clone())).await,
+    ///         _ => n * unsafe { spawner.heapify(safe_factorial(n - 1, spawner.clone())).await },
     ///     }
     /// }
     /// // Reusing executor is perfectly safe.
@@ -217,7 +239,7 @@ impl<'a> Spawner<'a> {
     /// async fn count(n: u32, spawner: Spawner<'_>) -> u32 {
     ///     match n {
     ///            0 => 0,
-    ///            _ => 1 + spawner.heapify(count(n - 1, spawner.clone())).await,
+    ///            _ => 1 + unsafe { spawner.heapify(count(n - 1, spawner.clone())).await },
     ///        }
     /// }
     /// let mut executor = Executor::new();
@@ -229,14 +251,15 @@ impl<'a> Spawner<'a> {
     /// // let new_executor = Executor::new();
     /// // let new_result = new_executor.execute(count(100, spawner.clone()));
     /// ```
-    pub fn heapify<'b, T: 'b>(&self, future: impl Future<Output = T> + 'b) -> HeapFuture<T> {
+    /// # Safety
+    /// Futures returned by heapify() must be awaited immediately.
+    pub unsafe fn heapify<'b, T: 'b>(&self, future: impl Future<Output = T> + 'b) -> HeapFuture<T> {
         let slot: Rc<RefCell<Option<T>>> = Rc::new(RefCell::new(None));
         let write_slot = slot.clone();
         let erased = async move {
             *write_slot.borrow_mut() = Some(future.await);
         };
         let task: BoxedTask<'b> = Box::pin(erased);
-        // Safety: the execution semantics gurantee that this future will survive long enough.
         let task: BoxedTask<'a> = unsafe { std::mem::transmute(task) };
         self.0.borrow_mut().push(task);
         HeapFuture(slot)

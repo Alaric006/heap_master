@@ -1359,7 +1359,7 @@ fn transform_heap_call(
             transformed_args.push(parse_quote!(#spawner.clone()));
             call.args = transformed_args;
 
-            syn::Result::Ok(parse_quote!(#(#attrs)* #spawner.heapify(#call).await))
+            syn::Result::Ok(parse_quote!(unsafe { #(#attrs)* #spawner.heapify(#call).await } ))
         }
         syn::Expr::MethodCall(mut method_call) => {
             method_call.method = generate_async_heap_fn_ident(&method_call.method);
@@ -1374,7 +1374,9 @@ fn transform_heap_call(
             transformed_args.push(parse_quote!(#spawner.clone()));
             method_call.args = transformed_args;
 
-            syn::Result::Ok(parse_quote!(#(#attrs)* #spawner.heapify(#method_call).await))
+            syn::Result::Ok(
+                parse_quote!( unsafe { #(#attrs)* #spawner.heapify(#method_call).await }),
+            )
         }
         other => syn::Result::Err(syn::Error::new(
             other.span(),

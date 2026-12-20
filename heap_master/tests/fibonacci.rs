@@ -14,12 +14,8 @@ fn fibonacci() {
             0 => 0,
             1 | 2 => 1,
             _ => {
-                spawner
-                    .heapify(fibonacci_async(n - 1, spawner.clone()))
-                    .await
-                    + spawner
-                        .heapify(fibonacci_async(n - 2, spawner.clone()))
-                        .await
+                (unsafe { spawner.heapify(fibonacci_async(n - 1, spawner.clone())) }).await
+                    + unsafe { spawner.heapify(fibonacci_async(n - 2, spawner.clone())) }.await
             }
         }
     }
