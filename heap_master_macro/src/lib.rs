@@ -220,7 +220,7 @@ impl ParsedFn {
         transformed_func.sig = generate_async_heap_fn_sig(&self.func.sig);
 
         let code_env = HeapMasterCodeEnv::infer(&transformed_func.sig);
-        transformed_func.block = Box::new(transform_block(*transformed_func.block, code_env)?);
+        *transformed_func.block = transform_block(*transformed_func.block, code_env)?;
 
         syn::Result::Ok(quote! {
             #[doc(hidden)]
@@ -260,6 +260,7 @@ impl ParsedFnDef {
 
         syn::Result::Ok(quote! {
             #[doc(hidden)]
+            #[allow(async_fn_in_trait)]
             #transformed_func
         })
     }
