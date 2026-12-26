@@ -4,14 +4,14 @@ version = 4
 
 [[package]]
 name = "heap_master"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "heap_master_macro",
 ]
 
 [[package]]
 name = "heap_master_macro"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "heap_master",
  "proc-macro2",

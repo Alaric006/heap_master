@@ -31,12 +31,8 @@ impl BinaryOp {
     }
 
     async fn typecheck_heap(&self, spawner: Spawner<'_>) -> Result<Type, TypeError> {
-        let left_ty = spawner
-            .heapify(self.lhs.typecheck_heap(spawner.clone()))
-            .await?;
-        let right_ty = spawner
-            .heapify(self.rhs.typecheck_heap(spawner.clone()))
-            .await?;
+        let left_ty = unsafe { spawner.heapify(self.lhs.typecheck_heap(spawner.clone())) }.await?;
+        let right_ty = unsafe { spawner.heapify(self.rhs.typecheck_heap(spawner.clone())) }.await?;
         if left_ty == right_ty {
             Result::Ok(left_ty)
         } else {
@@ -54,9 +50,7 @@ impl UnaryOp {
         self.val.typecheck_recursive()
     }
     async fn typecheck_heap(&self, spawner: Spawner<'_>) -> Result<Type, TypeError> {
-        spawner
-            .heapify(self.val.typecheck_heap(spawner.clone()))
-            .await
+        (unsafe { spawner.heapify(self.val.typecheck_heap(spawner.clone())) }).await
     }
 }
 
@@ -78,14 +72,10 @@ impl Expr {
     pub async fn typecheck_heap(&self, spawner: Spawner<'_>) -> Result<Type, TypeError> {
         match self {
             Expr::BinaryOp(binary_op) => {
-                spawner
-                    .heapify(binary_op.typecheck_heap(spawner.clone()))
-                    .await
+                (unsafe { spawner.heapify(binary_op.typecheck_heap(spawner.clone())) }).await
             }
             Expr::UnaryOp(unary_op) => {
-                spawner
-                    .heapify(unary_op.typecheck_heap(spawner.clone()))
-                    .await
+                (unsafe { spawner.heapify(unary_op.typecheck_heap(spawner.clone())) }).await
             }
             Expr::Literal(ty) => ty.typecheck(), // Base case: no need to heapify
         }

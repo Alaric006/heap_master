@@ -11,7 +11,7 @@ async fn count_async(n: i32, spawner: Spawner<'_>) -> i32 {
     if n == 0 {
         return 0;
     };
-    1 + spawner.heapify(count_async(n - 1, spawner.clone())).await
+    1 + unsafe { spawner.heapify(count_async(n - 1, spawner.clone())) }.await
 }
 
 fn count_iter(n: i32) -> i32 {
