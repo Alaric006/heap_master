@@ -15,7 +15,7 @@
 //!
 //! ```rust
 //! # #[cfg(feature = "macros")]
-//! # mod example {
+//! # fn main() {
 //! use heap_master::heapify;
 //! #[heapify]
 //! fn count(n: i32) -> i32 {
@@ -25,8 +25,10 @@
 //!     1 + heap_call!(count(n - 1))
 //! }
 //!
-//! assert_eq!(200, count(200))
+//! assert_eq!(200, count(200));
 //! # }
+//! # #[cfg(not(feature = "macros"))]
+//! # fn main() {}
 //! ```
 //! To prevent stack overflows:
 //!
