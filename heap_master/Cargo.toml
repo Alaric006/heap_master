@@ -1,6 +1,6 @@
 [package]
 name = "heap_master"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 authors = ["Alaric Jenkins <alaricjenkins@outlook.com>"]
 description = "Framework for executing recursive functions on the heap to provide stack-safety"
@@ -13,7 +13,7 @@ keywords = ["stack-safe", "heap", "recursive", "function"]
 macros = ["dep:heap_master_macro"]
 
 [dependencies]
-heap_master_macro = { version = "0.1", path = "../heap_master_macro/", optional = true }
+heap_master_macro = { version = "0.2", path = "../heap_master_macro/", optional = true }
 
 [[test]]
 name = "basic_macro"
